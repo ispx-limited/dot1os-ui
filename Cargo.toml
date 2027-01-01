@@ -1,0 +1,45 @@
+[package]
+name = "dot1os-ui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Official local gateway web UI for dot1os over TR-369 USP"
+publish = false
+
+[lib]
+name = "dot1os_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dot1os-ui"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hmac = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+pkcs8 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = { version = "0.13", default-features = false, features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+time = { version = "0.3", default-features = false, features = ["std"] }
+x25519-dalek = { version = "2", default-features = false }
+
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,172 @@
+{
+  "roles": [
+    {
+      "alias": "subscriber-ui",
+      "name": "Subscriber Gateway UI",
+      "description": "Scoped role for dot1os-ui interactive subscriber access. Explicitly denies provider-only controller, trust, MQTT, SSH, signing key, and app environment secret paths.",
+      "permissions": [
+        {
+          "order": 10,
+          "targets": [
+            "Device.DeviceInfo.",
+            "Device.Time.",
+            "Device.Ethernet.",
+            "Device.Bridging.",
+            "Device.IP.",
+            "Device.PPP.",
+            "Device.DHCPv4.",
+            "Device.DHCPv6.",
+            "Device.DNS.",
+            "Device.NAT.",
+            "Device.Firewall.",
+            "Device.RouterAdvertisement.",
+            "Device.WiFi.",
+            "Device.Hosts.",
+            "Device.LEDs.",
+            "Device.QoS.",
+            "Device.Routing.",
+            "Device.BulkData.",
+            "Device.Services.",
+            "Device.SoftwareModules."
+          ],
+          "Param": "r---",
+          "Obj": "r---",
+          "InstantiatedObj": "r---",
+          "CommandEvent": "r---"
+        },
+        {
+          "order": 20,
+          "targets": [
+            "Device.LocalAgent.Controller.",
+            "Device.LocalAgent.ControllerTrust.",
+            "Device.MQTT.",
+            "Device.SSH.",
+            "Device.DeviceInfo.X_ISPX-CO_ImageKey.",
+            "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_Allowed",
+            "Device.SoftwareModules.DeploymentUnit.*.URL",
+            "Device.SoftwareModules.ExecutionUnit.*.EnvVariable."
+          ],
+          "Param": "----",
+          "Obj": "----",
+          "InstantiatedObj": "----",
+          "CommandEvent": "----"
+        },
+        {
+          "order": 30,
+          "targets": [
+            "Device.DeviceInfo.FriendlyName",
+            "Device.WiFi.Radio.*.Enable",
+            "Device.WiFi.Radio.*.Channel",
+            "Device.WiFi.Radio.*.AutoChannelEnable",
+            "Device.WiFi.Radio.*.OperatingChannelBandwidth",
+            "Device.WiFi.SSID.*.Enable",
+            "Device.WiFi.SSID.*.SSID",
+            "Device.WiFi.AccessPoint.*.Enable",
+            "Device.WiFi.AccessPoint.*.SSIDAdvertisementEnabled",
+            "Device.WiFi.AccessPoint.*.IsolationEnable",
+            "Device.WiFi.AccessPoint.*.Security.ModeEnabled",
+            "Device.WiFi.AccessPoint.*.Security.KeyPassphrase",
+            "Device.WiFi.AccessPoint.*.Security.SAEPassphrase",
+            "Device.DHCPv4.Server.Pool.*.MinAddress",
+            "Device.DHCPv4.Server.Pool.*.MaxAddress",
+            "Device.DHCPv4.Server.Pool.*.LeaseTime",
+            "Device.DHCPv4.Server.Pool.*.DNSServers"
+          ],
+          "Param": "rw--",
+          "Obj": "r---",
+          "InstantiatedObj": "r---",
+          "CommandEvent": "r---"
+        },
+        {
+          "order": 35,
+          "targets": [
+            "Device.NAT.PortMapping.",
+            "Device.Firewall.Pinhole.",
+            "Device.DNS.Relay.Forwarding."
+          ],
+          "Param": "rw--",
+          "Obj": "rw--",
+          "InstantiatedObj": "rw--",
+          "CommandEvent": "r---"
+        },
+        {
+          "order": 40,
+          "targets": [
+            "Device.IP.Diagnostics.IPPing()",
+            "Device.IP.Diagnostics.TraceRoute()",
+            "Device.DNS.Diagnostics.NSLookupDiagnostics()",
+            "Device.WiFi.NeighboringWiFiDiagnostic()",
+            "Device.SoftwareModules.ExecutionUnit.*.SetRequestedState()"
+          ],
+          "Param": "r---",
+          "Obj": "r---",
+          "InstantiatedObj": "r---",
+          "CommandEvent": "r-xn"
+        },
+        {
+          "order": 45,
+          "targets": [
+            "Device.LocalAgent.Request."
+          ],
+          "Param": "r---",
+          "Obj": "r---",
+          "InstantiatedObj": "r---",
+          "CommandEvent": "r---"
+        }
+      ]
+    },
+    {
+      "alias": "subscriber-ui-readonly",
+      "name": "Subscriber Gateway UI (Read-Only)",
+      "description": "Read-only role for dot1os-ui. Edit controls and diagnostic commands automatically hide or return read-only.",
+      "permissions": [
+        {
+          "order": 10,
+          "targets": [
+            "Device.DeviceInfo.",
+            "Device.Time.",
+            "Device.Ethernet.",
+            "Device.Bridging.",
+            "Device.IP.",
+            "Device.PPP.",
+            "Device.DHCPv4.",
+            "Device.DHCPv6.",
+            "Device.DNS.",
+            "Device.NAT.",
+            "Device.Firewall.",
+            "Device.RouterAdvertisement.",
+            "Device.WiFi.",
+            "Device.Hosts.",
+            "Device.LEDs.",
+            "Device.QoS.",
+            "Device.Routing.",
+            "Device.BulkData.",
+            "Device.Services.",
+            "Device.SoftwareModules."
+          ],
+          "Param": "r---",
+          "Obj": "r---",
+          "InstantiatedObj": "r---",
+          "CommandEvent": "r---"
+        },
+        {
+          "order": 20,
+          "targets": [
+            "Device.LocalAgent.Controller.",
+            "Device.LocalAgent.ControllerTrust.",
+            "Device.MQTT.",
+            "Device.SSH.",
+            "Device.DeviceInfo.X_ISPX-CO_ImageKey.",
+            "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_Allowed",
+            "Device.SoftwareModules.DeploymentUnit.*.URL",
+            "Device.SoftwareModules.ExecutionUnit.*.EnvVariable."
+          ],
+          "Param": "----",
+          "Obj": "----",
+          "InstantiatedObj": "----",
+          "CommandEvent": "----"
+        }
+      ]
+    }
+  ]
+}

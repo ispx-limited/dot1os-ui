@@ -1,0 +1,5 @@
+/target
+/out
+.worktrees/
+*.log
+.DS_Store
