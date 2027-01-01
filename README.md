@@ -22,7 +22,7 @@ It gives subscribers a clean, white-labelable home router interface and gives op
 
 ## Security model
 
-- **Rust static musl binary** with `#![forbid(unsafe_code)]`, pure-Rust TLS 1.3 (`rustls` with a minimal `rustls-rustcrypto` provider), and zero external runtime inside a `FROM scratch` OCI image.
+- **Rust static musl binary** with `#![forbid(unsafe_code)]`, pure-Rust TLS 1.3 (`rustls` with hybrid post-quantum `X25519MLKEM768` and `secp384r1MLKEM1024`, interim `secp384r1` fallback, `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`, and ECDSA P-384 certificates), and zero external runtime inside a `FROM scratch` OCI image.
 - **TR-369 UDS MTP only:** connects to `/run/usp/broker_agent_path` (fallback `/var/run/usp/broker_agent_path`) using `_USP` framing and protobuf records.
 - **Broker-aware limits:** keeps a bounded read cache, batches form saves into a single `Set` commit, avoids creating `Device.LocalAgent.Subscription.` rows for diagnostics, matches async `OperationComplete` by unique `command_key`, and handles USP errors `7003` (size/rate limit), `7005` (flash budget exceeded), `7006` (permission denied), and `7026` (unsupported path) cleanly.
 - **Auth and sessions:** PBKDF2-HMAC-SHA256 password verification (210,000 iterations, low memory for constrained containers), bounded in-memory sessions (max 16), `HttpOnly; SameSite=Strict; Secure` cookies, per-session `X-CSRF-Token`, Origin checks, and per-IP brute-force backoff.
@@ -45,7 +45,7 @@ All settings are passed via `InstallDU()` `EnvVariable` entries.
 | `UI_ALLOW_PASSWORD_CHANGE` | `false` | Allow saving a new password hash to `$UI_DATA_DIR/auth.json` |
 | `UI_DATA_DIR` | `/data` | Optional `ApplicationData` mount for explicit password and TLS cert persistence |
 | `UI_TLS_CERT` | none | Path to PEM certificate chain |
-| `UI_TLS_KEY` | none | Path to PEM private key (ECDSA P-256) |
+| `UI_TLS_KEY` | none | Path to PEM private key (ECDSA P-384) |
 | `UI_TLS_SAN_IPS` | none | Comma-separated extra IPs or DNS names for the auto-generated self-signed certificate |
 | `UI_BRAND_NAME` | `ispx` | Display brand name (white-label override) |
 | `UI_BRAND_SUBTITLE` | `Gateway` | Subtitle shown beside the brand name |

@@ -751,11 +751,7 @@ impl ServerCertVerifier for AcceptAnyCert {
         Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::ED25519,
-        ]
+        vec![rustls::SignatureScheme::ECDSA_NISTP384_SHA384]
     }
 }
 
@@ -776,31 +772,56 @@ fn tls_self_signed_handshake_and_secure_cookie() {
         let _ = serve(listener, state);
     });
 
-    let provider = Arc::new(tls::crypto_provider());
-    let client_cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
     let _ = RootCertStore::empty();
-    let sni = ServerName::try_from("localhost").unwrap();
-    let conn = ClientConnection::new(Arc::new(client_cfg), sni).unwrap();
-    let tcp = TcpStream::connect(addr).unwrap();
-    let mut stream = StreamOwned::new(conn, tcp);
-    let body = r#"{"username":"admin","password":"tls-test-pass-123"}"#;
-    let req = format!(
-        "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
+    let run_login = |kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+                     want_group: rustls::NamedGroup| {
+        let mut provider = tls::crypto_provider();
+        provider.kx_groups = kx_groups;
+        let client_cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        let sni = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(Arc::new(client_cfg), sni).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut stream = StreamOwned::new(conn, tcp);
+        let body = r#"{"username":"admin","password":"tls-test-pass-123"}"#;
+        let req = format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 200 "), "{want_group:?}: {text}");
+        assert!(text.contains("; Secure"));
+        assert!(text.contains("Strict-Transport-Security:"));
+        assert_eq!(
+            stream.conn.negotiated_key_exchange_group().unwrap().name(),
+            want_group
+        );
+        assert_eq!(
+            stream.conn.negotiated_cipher_suite().unwrap().suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+    };
+
+    // Default preference negotiates hybrid X25519MLKEM768 + TLS13_AES_256_GCM_SHA384.
+    run_login(
+        tls::crypto_provider().kx_groups,
+        rustls::NamedGroup::X25519MLKEM768,
     );
-    stream.write_all(req.as_bytes()).unwrap();
-    stream.flush().unwrap();
-    let mut out = Vec::new();
-    let _ = stream.read_to_end(&mut out);
-    let text = String::from_utf8_lossy(&out);
-    assert!(text.starts_with("HTTP/1.1 200 "));
-    assert!(text.contains("; Secure"));
-    assert!(text.contains("Strict-Transport-Security:"));
+    // CNSA 2.0 hybrid P-384 + ML-KEM-1024 round-trip.
+    run_login(
+        vec![&tls::Secp384r1MlKem1024Kx],
+        rustls::NamedGroup::secp384r1MLKEM1024,
+    );
+    // Interim classical P-384 fallback.
+    run_login(vec![&tls::Secp384r1Kx], rustls::NamedGroup::secp384r1);
 }
 
 #[test]

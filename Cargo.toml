@@ -18,7 +18,8 @@ path = "src/main.rs"
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+ml-kem = { version = "0.3", default-features = false }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 pkcs8 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }

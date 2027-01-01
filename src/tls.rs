@@ -1,18 +1,29 @@
-//! Pure-Rust TLS 1.3 configuration using `rustls` with a minimal CryptoProvider.
+//! Pure-Rust TLS 1.3 configuration using `rustls` with a minimal post-quantum
+//! hybrid `CryptoProvider` aligned with CNSA 2.0 / P-384 interim guidance.
 //!
-//! Only wires the algorithms this server actually uses (TLS 1.3, ChaCha20-Poly1305,
-//! AES-128-GCM, X25519, secp256r1, and ECDSA P-256 signing keys) so LTO eliminates
-//! unused RSA, P-384, Ed25519, TLS 1.2, and client-verification tables.
+//! Key exchange (preference order):
+//! 1. `X25519MLKEM768` (ML-KEM-768 || X25519 hybrid, default in modern browsers)
+//! 2. `secp384r1MLKEM1024` (secp384r1 || ML-KEM-1024 hybrid)
+//! 3. `secp384r1` (interim classical fallback)
 //!
-//! Uses an explicit PEM cert/key (ECDSA P-256) when configured, otherwise loads or
-//! generates a per-device self-signed ECDSA P-256 certificate. Generated certs are
+//! Standalone P-256 and standalone X25519 key exchange are intentionally excluded.
+//! Cipher suites: `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`.
+//! Certificates: ECDSA P-384 (SHA-384).
+//!
+//! Uses an explicit PEM cert/key (ECDSA P-384) when configured, otherwise loads or
+//! generates a per-device self-signed ECDSA P-384 certificate. Generated certs are
 //! persisted once only when `UI_DATA_DIR` already exists and is writable.
 
 use crate::config::Config;
-use p256::ecdh::EphemeralSecret as P256EphemeralSecret;
-use p256::ecdsa::signature::Signer as _;
-use p256::ecdsa::{Signature, SigningKey};
-use p256::{EncodedPoint, PublicKey as P256PublicKey, SecretKey};
+use ml_kem::kem::{Ciphertext, Decapsulate, Key, KeyExport};
+use ml_kem::{
+    B32, DecapsulationKey768, DecapsulationKey1024, EncapsulationKey768, EncapsulationKey1024,
+    MlKem768, MlKem1024, Seed,
+};
+use p384::ecdh::EphemeralSecret as P384EphemeralSecret;
+use p384::ecdsa::signature::Signer as _;
+use p384::ecdsa::{Signature, SigningKey};
+use p384::{EncodedPoint, PublicKey as P384PublicKey, SecretKey};
 use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rand_core::{OsRng, RngCore};
 use rcgen::{
@@ -20,14 +31,15 @@ use rcgen::{
     SignatureAlgorithm as RcgenSigAlg,
 };
 use rustls::crypto::{
-    ActiveKeyExchange, CryptoProvider, KeyProvider, SharedSecret, SupportedKxGroup,
-    WebPkiSupportedAlgorithms,
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, KeyProvider, SharedSecret,
+    SupportedKxGroup, WebPkiSupportedAlgorithms,
 };
+use rustls::ffdhe_groups::FfdheGroup;
 use rustls::server::ServerSessionMemoryCache;
 use rustls::sign::{Signer, SigningKey as RustlsSigningKey};
 use rustls::{
-    Error as TlsError, NamedGroup, PeerMisbehaved, ServerConfig, SignatureAlgorithm,
-    SignatureScheme,
+    Error as TlsError, NamedGroup, PeerMisbehaved, ProtocolVersion, ServerConfig,
+    SignatureAlgorithm, SignatureScheme,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::fs::{self, File};
@@ -40,70 +52,271 @@ use x25519_dalek::{EphemeralSecret as X25519EphemeralSecret, PublicKey as X25519
 
 const TLS_SESSION_CACHE_CAPACITY: usize = 16;
 
-#[derive(Debug)]
-struct X25519Kx;
+const X25519_LEN: usize = 32;
+const SECP384R1_LEN: usize = 97;
+const MLKEM768_EK_LEN: usize = 1184;
+const MLKEM768_CT_LEN: usize = 1088;
+const MLKEM1024_EK_LEN: usize = 1568;
+const MLKEM1024_CT_LEN: usize = 1568;
 
-impl SupportedKxGroup for X25519Kx {
+fn invalid_key_share() -> TlsError {
+    TlsError::from(PeerMisbehaved::InvalidKeyShare)
+}
+
+fn random_seed() -> Result<Seed, TlsError> {
+    let mut seed = Seed::default();
+    OsRng
+        .try_fill_bytes(&mut seed)
+        .map_err(|_| TlsError::General("RNG failure generating ML-KEM seed".into()))?;
+    Ok(seed)
+}
+
+fn random_b32() -> Result<B32, TlsError> {
+    let mut m = B32::default();
+    OsRng
+        .try_fill_bytes(&mut m)
+        .map_err(|_| TlsError::General("RNG failure generating ML-KEM randomness".into()))?;
+    Ok(m)
+}
+
+/// Hybrid `X25519MLKEM768` (`draft-ietf-tls-ecdhe-mlkem`):
+/// client share = ML-KEM-768 ek (1184) || X25519 pub (32)
+/// server share = ML-KEM-768 ct (1088) || X25519 pub (32)
+/// shared secret = ML-KEM-768 ss (32) || X25519 ss (32)
+#[derive(Debug)]
+pub struct X25519MlKem768Kx;
+
+impl SupportedKxGroup for X25519MlKem768Kx {
     fn name(&self) -> NamedGroup {
-        NamedGroup::X25519
+        NamedGroup::X25519MLKEM768
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
     }
 
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
-        let secret = X25519EphemeralSecret::random_from_rng(OsRng);
-        let public = X25519PublicKey::from(&secret);
-        Ok(Box::new(X25519ActiveKx { secret, public }))
+        let dk = Box::new(DecapsulationKey768::from_seed(random_seed()?));
+        let x_secret = X25519EphemeralSecret::random_from_rng(OsRng);
+        let x_pub = X25519PublicKey::from(&x_secret);
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        let mut combined = Vec::with_capacity(MLKEM768_EK_LEN + X25519_LEN);
+        combined.extend_from_slice(&ek_bytes);
+        combined.extend_from_slice(x_pub.as_bytes());
+        Ok(Box::new(X25519MlKem768Active {
+            dk,
+            x_secret,
+            combined_pub_key: combined,
+        }))
+    }
+
+    fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, TlsError> {
+        if client_share.len() != MLKEM768_EK_LEN + X25519_LEN {
+            return Err(invalid_key_share());
+        }
+        let (pq_share, cl_share) = client_share.split_at(MLKEM768_EK_LEN);
+        let ek_arr =
+            Key::<EncapsulationKey768>::try_from(pq_share).map_err(|_| invalid_key_share())?;
+        let ek = Box::new(EncapsulationKey768::new(&ek_arr).map_err(|_| invalid_key_share())?);
+        let (ct, pq_ss) = ek.encapsulate_deterministic(&random_b32()?);
+
+        let peer_x: [u8; X25519_LEN] = cl_share.try_into().map_err(|_| invalid_key_share())?;
+        let x_secret = X25519EphemeralSecret::random_from_rng(OsRng);
+        let x_pub = X25519PublicKey::from(&x_secret);
+        let x_ss = x_secret.diffie_hellman(&X25519PublicKey::from(peer_x));
+
+        let mut pub_key = Vec::with_capacity(MLKEM768_CT_LEN + X25519_LEN);
+        pub_key.extend_from_slice(&ct);
+        pub_key.extend_from_slice(x_pub.as_bytes());
+
+        let mut secret = Vec::with_capacity(64);
+        secret.extend_from_slice(&pq_ss);
+        secret.extend_from_slice(x_ss.as_bytes());
+
+        Ok(CompletedKeyExchange {
+            group: NamedGroup::X25519MLKEM768,
+            pub_key,
+            secret: SharedSecret::from(secret),
+        })
     }
 }
 
-struct X25519ActiveKx {
-    secret: X25519EphemeralSecret,
-    public: X25519PublicKey,
+struct X25519MlKem768Active {
+    dk: Box<DecapsulationKey768>,
+    x_secret: X25519EphemeralSecret,
+    combined_pub_key: Vec<u8>,
 }
 
-impl ActiveKeyExchange for X25519ActiveKx {
+impl ActiveKeyExchange for X25519MlKem768Active {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, TlsError> {
-        let peer_bytes: [u8; 32] = peer_pub_key
-            .try_into()
-            .map_err(|_| TlsError::from(PeerMisbehaved::InvalidKeyShare))?;
-        let shared = self
-            .secret
-            .diffie_hellman(&X25519PublicKey::from(peer_bytes));
-        Ok(SharedSecret::from(shared.as_bytes().as_slice()))
+        if peer_pub_key.len() != MLKEM768_CT_LEN + X25519_LEN {
+            return Err(invalid_key_share());
+        }
+        let (pq_ct, cl_share) = peer_pub_key.split_at(MLKEM768_CT_LEN);
+        let ct = Ciphertext::<MlKem768>::try_from(pq_ct).map_err(|_| invalid_key_share())?;
+        let pq_ss = self.dk.decapsulate(&ct);
+
+        let peer_x: [u8; X25519_LEN] = cl_share.try_into().map_err(|_| invalid_key_share())?;
+        let x_ss = self.x_secret.diffie_hellman(&X25519PublicKey::from(peer_x));
+
+        let mut secret = Vec::with_capacity(64);
+        secret.extend_from_slice(&pq_ss);
+        secret.extend_from_slice(x_ss.as_bytes());
+        Ok(SharedSecret::from(secret))
     }
 
     fn pub_key(&self) -> &[u8] {
-        self.public.as_bytes()
+        &self.combined_pub_key
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
     }
 
     fn group(&self) -> NamedGroup {
-        NamedGroup::X25519
+        NamedGroup::X25519MLKEM768
     }
 }
 
+/// Hybrid `secp384r1MLKEM1024` (`draft-ietf-tls-ecdhe-mlkem`):
+/// client share = secp384r1 pub (97) || ML-KEM-1024 ek (1568)
+/// server share = secp384r1 pub (97) || ML-KEM-1024 ct (1568)
+/// shared secret = secp384r1 ss (48) || ML-KEM-1024 ss (32)
 #[derive(Debug)]
-struct Secp256r1Kx;
+pub struct Secp384r1MlKem1024Kx;
 
-impl SupportedKxGroup for Secp256r1Kx {
+impl SupportedKxGroup for Secp384r1MlKem1024Kx {
     fn name(&self) -> NamedGroup {
-        NamedGroup::secp256r1
+        NamedGroup::secp384r1MLKEM1024
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
     }
 
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
-        let secret = P256EphemeralSecret::random(&mut OsRng);
-        let public = EncodedPoint::from(secret.public_key());
-        Ok(Box::new(Secp256r1ActiveKx { secret, public }))
+        let p_secret = P384EphemeralSecret::random(&mut OsRng);
+        let p_pub = EncodedPoint::from(p_secret.public_key());
+        let dk = Box::new(DecapsulationKey1024::from_seed(random_seed()?));
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        let mut combined = Vec::with_capacity(SECP384R1_LEN + MLKEM1024_EK_LEN);
+        combined.extend_from_slice(p_pub.as_bytes());
+        combined.extend_from_slice(&ek_bytes);
+        Ok(Box::new(Secp384r1MlKem1024Active {
+            p_secret,
+            dk,
+            combined_pub_key: combined,
+        }))
+    }
+
+    fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, TlsError> {
+        if client_share.len() != SECP384R1_LEN + MLKEM1024_EK_LEN {
+            return Err(invalid_key_share());
+        }
+        let (cl_share, pq_share) = client_share.split_at(SECP384R1_LEN);
+        let peer_p = P384PublicKey::from_sec1_bytes(cl_share).map_err(|_| invalid_key_share())?;
+        let p_secret = P384EphemeralSecret::random(&mut OsRng);
+        let p_pub = EncodedPoint::from(p_secret.public_key());
+        let p_ss = p_secret.diffie_hellman(&peer_p);
+
+        let ek_arr =
+            Key::<EncapsulationKey1024>::try_from(pq_share).map_err(|_| invalid_key_share())?;
+        let ek = Box::new(EncapsulationKey1024::new(&ek_arr).map_err(|_| invalid_key_share())?);
+        let (ct, pq_ss) = ek.encapsulate_deterministic(&random_b32()?);
+
+        let mut pub_key = Vec::with_capacity(SECP384R1_LEN + MLKEM1024_CT_LEN);
+        pub_key.extend_from_slice(p_pub.as_bytes());
+        pub_key.extend_from_slice(&ct);
+
+        let mut secret = Vec::with_capacity(80);
+        secret.extend_from_slice(p_ss.raw_secret_bytes().as_slice());
+        secret.extend_from_slice(&pq_ss);
+
+        Ok(CompletedKeyExchange {
+            group: NamedGroup::secp384r1MLKEM1024,
+            pub_key,
+            secret: SharedSecret::from(secret),
+        })
     }
 }
 
-struct Secp256r1ActiveKx {
-    secret: P256EphemeralSecret,
+struct Secp384r1MlKem1024Active {
+    p_secret: P384EphemeralSecret,
+    dk: Box<DecapsulationKey1024>,
+    combined_pub_key: Vec<u8>,
+}
+
+impl ActiveKeyExchange for Secp384r1MlKem1024Active {
+    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, TlsError> {
+        if peer_pub_key.len() != SECP384R1_LEN + MLKEM1024_CT_LEN {
+            return Err(invalid_key_share());
+        }
+        let (cl_share, pq_ct) = peer_pub_key.split_at(SECP384R1_LEN);
+        let peer_p = P384PublicKey::from_sec1_bytes(cl_share).map_err(|_| invalid_key_share())?;
+        let p_ss = self.p_secret.diffie_hellman(&peer_p);
+
+        let ct = Ciphertext::<MlKem1024>::try_from(pq_ct).map_err(|_| invalid_key_share())?;
+        let pq_ss = self.dk.decapsulate(&ct);
+
+        let mut secret = Vec::with_capacity(80);
+        secret.extend_from_slice(p_ss.raw_secret_bytes().as_slice());
+        secret.extend_from_slice(&pq_ss);
+        Ok(SharedSecret::from(secret))
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.combined_pub_key
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::secp384r1MLKEM1024
+    }
+}
+
+/// Interim classical `secp384r1` key exchange fallback (CNSA 1.0).
+#[derive(Debug)]
+pub struct Secp384r1Kx;
+
+impl SupportedKxGroup for Secp384r1Kx {
+    fn name(&self) -> NamedGroup {
+        NamedGroup::secp384r1
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
+    }
+
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
+        let secret = P384EphemeralSecret::random(&mut OsRng);
+        let public = EncodedPoint::from(secret.public_key());
+        Ok(Box::new(Secp384r1ActiveKx { secret, public }))
+    }
+}
+
+struct Secp384r1ActiveKx {
+    secret: P384EphemeralSecret,
     public: EncodedPoint,
 }
 
-impl ActiveKeyExchange for Secp256r1ActiveKx {
+impl ActiveKeyExchange for Secp384r1ActiveKx {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, TlsError> {
-        let peer = P256PublicKey::from_sec1_bytes(peer_pub_key)
-            .map_err(|_| TlsError::from(PeerMisbehaved::InvalidKeyShare))?;
+        let peer = P384PublicKey::from_sec1_bytes(peer_pub_key).map_err(|_| invalid_key_share())?;
         let shared = self.secret.diffie_hellman(&peer);
         Ok(SharedSecret::from(shared.raw_secret_bytes().as_slice()))
     }
@@ -112,42 +325,46 @@ impl ActiveKeyExchange for Secp256r1ActiveKx {
         self.public.as_bytes()
     }
 
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
     fn group(&self) -> NamedGroup {
-        NamedGroup::secp256r1
+        NamedGroup::secp384r1
     }
 }
 
 #[derive(Debug)]
-struct P256KeyProvider;
+struct P384KeyProvider;
 
-impl KeyProvider for P256KeyProvider {
+impl KeyProvider for P384KeyProvider {
     fn load_private_key(
         &self,
         key_der: PrivateKeyDer<'static>,
     ) -> Result<Arc<dyn RustlsSigningKey>, TlsError> {
         let key = match key_der {
             PrivateKeyDer::Pkcs8(der) => SigningKey::from_pkcs8_der(der.secret_pkcs8_der())
-                .map_err(|_| TlsError::General("invalid PKCS#8 ECDSA P-256 private key".into()))?,
+                .map_err(|_| TlsError::General("invalid PKCS#8 ECDSA P-384 private key".into()))?,
             PrivateKeyDer::Sec1(der) => SecretKey::from_sec1_der(der.secret_sec1_der())
                 .map(SigningKey::from)
-                .map_err(|_| TlsError::General("invalid SEC1 ECDSA P-256 private key".into()))?,
+                .map_err(|_| TlsError::General("invalid SEC1 ECDSA P-384 private key".into()))?,
             _ => {
                 return Err(TlsError::General(
-                    "only ECDSA P-256 private keys are supported".into(),
+                    "only ECDSA P-384 private keys are supported".into(),
                 ));
             }
         };
-        Ok(Arc::new(P256SigningKey(Arc::new(key))))
+        Ok(Arc::new(P384SigningKey(Arc::new(key))))
     }
 }
 
 #[derive(Debug)]
-struct P256SigningKey(Arc<SigningKey>);
+struct P384SigningKey(Arc<SigningKey>);
 
-impl RustlsSigningKey for P256SigningKey {
+impl RustlsSigningKey for P384SigningKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        if offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
-            Some(Box::new(P256Signer(Arc::clone(&self.0))))
+        if offered.contains(&SignatureScheme::ECDSA_NISTP384_SHA384) {
+            Some(Box::new(P384Signer(Arc::clone(&self.0))))
         } else {
             None
         }
@@ -159,44 +376,46 @@ impl RustlsSigningKey for P256SigningKey {
 }
 
 #[derive(Debug)]
-struct P256Signer(Arc<SigningKey>);
+struct P384Signer(Arc<SigningKey>);
 
-impl Signer for P256Signer {
+impl Signer for P384Signer {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
         let sig: Signature = self.0.sign(message);
         Ok(sig.to_der().as_bytes().to_vec())
     }
 
     fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ECDSA_NISTP256_SHA256
+        SignatureScheme::ECDSA_NISTP384_SHA384
     }
 }
 
-/// Returns a minimal pure-Rust TLS 1.3 `CryptoProvider` for server use.
+/// Returns a minimal pure-Rust TLS 1.3 `CryptoProvider` with hybrid ML-KEM
+/// key exchange, `secp384r1` fallback, CNSA 2.0 `TLS_AES_256_GCM_SHA384`, and
+/// ECDSA P-384 signing keys.
 pub fn crypto_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: vec![
+            rustls_rustcrypto::TLS13_AES_256_GCM_SHA384,
             rustls_rustcrypto::TLS13_CHACHA20_POLY1305_SHA256,
-            rustls_rustcrypto::TLS13_AES_128_GCM_SHA256,
         ],
-        kx_groups: vec![&X25519Kx, &Secp256r1Kx],
+        kx_groups: vec![&X25519MlKem768Kx, &Secp384r1MlKem1024Kx, &Secp384r1Kx],
         signature_verification_algorithms: WebPkiSupportedAlgorithms {
             all: &[],
             mapping: &[],
         },
         secure_random: &rustls_rustcrypto::Provider,
-        key_provider: &P256KeyProvider,
+        key_provider: &P384KeyProvider,
     }
 }
 
-struct P256RemoteKey {
+struct P384RemoteKey {
     signing_key: SigningKey,
     public_key_sec1: Vec<u8>,
 }
 
-impl RemoteKeyPair for P256RemoteKey {
+impl RemoteKeyPair for P384RemoteKey {
     fn algorithm(&self) -> &'static RcgenSigAlg {
-        &rcgen::PKCS_ECDSA_P256_SHA256
+        &rcgen::PKCS_ECDSA_P384_SHA384
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
@@ -221,7 +440,7 @@ fn generate_self_signed(extra_sans: &[String]) -> Result<(String, String), Strin
         .map_err(|e| format!("encode EC key: {e}"))?
         .to_string();
 
-    let key_pair = KeyPair::from_remote(Box::new(P256RemoteKey {
+    let key_pair = KeyPair::from_remote(Box::new(P384RemoteKey {
         signing_key,
         public_key_sec1,
     }))
