@@ -1399,9 +1399,19 @@ async function renderSettingsForwarding(pane) {
     const extIn = el("input", { type: "number", min: "1", max: "65535", required: true });
     const ipIn = el("input", { type: "text", placeholder: "192.168.1.50", required: true });
     const intIn = el("input", { type: "number", min: "1", max: "65535", required: true });
+    const isAppOwned = (p) => String(p.internal_client || "").startsWith("172.30.") || String(p.alias || "").includes("-pm-");
     pane.appendChild(makeCard("Active rules", null, makeTable(
       ["Description", "Protocol", "External", "Internal", "Status", "Action"],
-      data.port_mappings.data.map((p) => [p.description || p.alias, p.protocol, p.external_port, el("span", { class: "mono", text: `${p.internal_client}:${p.internal_port}` }), statusPill(p.status), el("button", { class: "btn btn-danger btn-sm", type: "button", text: "Delete", onClick: async () => { try { await apiFetch(`/api/network/port-mapping?path=${encodeURIComponent(p.path)}`, { method: "DELETE" }); toast("Rule deleted."); clear(pane); renderSettingsForwarding(pane); } catch (err) { toast(err.message, "err"); } } })]),
+      data.port_mappings.data.map((p) => [
+        p.description || p.alias,
+        p.protocol,
+        p.external_port,
+        el("span", { class: "mono", text: `${p.internal_client}:${p.internal_port}` }),
+        statusPill(p.status),
+        isAppOwned(p)
+          ? el("span", { class: "pill", text: "System" })
+          : el("button", { class: "btn btn-danger btn-sm", type: "button", text: "Delete", onClick: async () => { try { await apiFetch(`/api/network/port-mapping?path=${encodeURIComponent(p.path)}`, { method: "DELETE" }); toast("Rule deleted."); clear(pane); renderSettingsForwarding(pane); } catch (err) { toast(err.message, "err"); } } }),
+      ]),
       "No IPv4 port forwarding rules.",
     )));
     pane.appendChild(makeCard("Add IPv4 rule", null, el("form", {

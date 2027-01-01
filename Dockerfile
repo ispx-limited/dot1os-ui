@@ -58,6 +58,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       *) echo "unsupported platform: ${TARGETARCH}${TARGETVARIANT}" >&2; exit 1 ;; \
     esac
 
+FROM scratch AS binary
+COPY --from=build /dot1os-ui /dot1os-ui
+
 FROM scratch
 COPY --from=build /dot1os-ui /usr/bin/dot1os-ui
 ENTRYPOINT ["/usr/bin/dot1os-ui"]

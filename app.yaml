@@ -1,0 +1,61 @@
+# What this app is, what it ships and what it needs from a gateway.
+# The cpecontainers index reads this file from a release.
+apiVersion: cpecontainers.io/v1alpha1
+kind: Application
+metadata:
+  name: dot1os-ui
+  displayName: dot1os UI
+  license: Apache-2.0
+  description: Sandboxed local gateway web UI and read-only TR-181 explorer over TR-369 USP.
+spec:
+  capability:
+    category: management
+    observationPoint: gateway
+    settings: environment
+    output: [http-page, http-json]
+  implementations:
+    - execution: container
+      language: rust
+      linkage: static-musl
+      platforms: [linux/arm/v7, linux/arm64, linux/amd64, linux/mips, linux/mipsle]
+  footprint:
+    # Declared limits. Measured values on dot1os: 1.59 MiB binary, 3.98 MiB RAM under 8 MiB cap.
+    binaryBytesMax: 2500000
+    memoryBytesMax: 8388608
+    processes: 1
+    persistentWrites: none
+  requires:
+    - feature: lan-listen
+      level: required
+    - feature: usp-broker-agent-socket
+      level: required
+    - feature: device-identity
+      level: optional
+      without: Device identity and firmware slot details are omitted.
+    - feature: hosts-table
+      level: optional
+      without: Client devices fall back to DHCP leases and Wi-Fi stations.
+    - feature: dhcp-leases
+      level: optional
+      without: DHCP server pools and active leases are hidden.
+    - feature: dns-forwarding
+      level: optional
+      without: DNS relay status and forwarders are hidden.
+    - feature: firewall-rules
+      level: optional
+      without: IPv6 firewall pinholes and port forwarding views are hidden.
+    - feature: wifi-data-model
+      level: optional
+      without: Wi-Fi radios, SSIDs, and station tables are hidden.
+    - feature: easymesh
+      level: optional
+      without: EasyMesh extender nodes and steering statistics are hidden.
+    - feature: ip-diagnostics
+      level: optional
+      without: Ping, traceroute, and DNS lookup tools are unavailable.
+    - feature: system-log
+      level: optional
+      without: The redacted system log viewer is unavailable.
+    - feature: persistent-storage
+      level: optional
+      without: Password changes and generated TLS certificates stay in memory only.

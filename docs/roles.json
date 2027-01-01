@@ -43,6 +43,8 @@
             "Device.SSH.",
             "Device.DeviceInfo.X_ISPX-CO_ImageKey.",
             "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_Allowed",
+            "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_AllowedRegistries",
+            "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_RequireSignature",
             "Device.SoftwareModules.DeploymentUnit.*.URL",
             "Device.SoftwareModules.ExecutionUnit.*.EnvVariable."
           ],
@@ -158,6 +160,8 @@
             "Device.SSH.",
             "Device.DeviceInfo.X_ISPX-CO_ImageKey.",
             "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_Allowed",
+            "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_AllowedRegistries",
+            "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_RequireSignature",
             "Device.SoftwareModules.DeploymentUnit.*.URL",
             "Device.SoftwareModules.ExecutionUnit.*.EnvVariable."
           ],

@@ -2,19 +2,15 @@ name: release-please
 
 # Keeps one Release PR open against main with the next version and the
 # changelog entry built from the commits since the last tag. Merging that PR
-# creates the vX.Y.Z tag and the GitHub Release; workflows that publish or
-# deploy trigger on the tag. Tags pushed with the default GITHUB_TOKEN start
-# no workflows, which is why the step below mints a GitHub App token when the
-# repo has one configured.
+# creates the vX.Y.Z tag and the GitHub Release, and the publish job below
+# then builds, attests, signs, and attaches the multi-arch OCI image and
+# static binaries.
 on:
   push:
     branches: [main]
-  workflow_dispatch: {} # refresh the Release PR after a commit override
+  workflow_dispatch: {}
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 concurrency:
   group: release-please
@@ -23,6 +19,10 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     steps:
       - name: Mint release token
         id: app
@@ -34,9 +34,117 @@ jobs:
 
       - name: Warn when no release token is configured
         if: vars.RELEASE_APP_ID == ''
-        run: echo "::warning::RELEASE_APP_ID is not set. A tag created with the default token does not start the workflows that publish the release."
+        run: echo "::warning::RELEASE_APP_ID is not set. A Release PR opened with the default token starts no checks."
 
       - name: Release Please
+        id: release
         uses: googleapis/release-please-action@v5
         with:
           token: ${{ steps.app.outputs.token || github.token }}
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+
+  publish:
+    needs: release
+    if: needs.release.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Extract static binaries for every architecture
+        run: |
+          mkdir -p out tmpbin
+          for spec in \
+            "linux/amd64:x86_64-unknown-linux-musl" \
+            "linux/arm64:aarch64-unknown-linux-musl" \
+            "linux/arm/v7:armv7-unknown-linux-musleabihf" \
+            "linux/mips:mips-unknown-linux-musl" \
+            "linux/mipsle:mipsel-unknown-linux-musl"; do
+            platform="${spec%%:*}"
+            triple="${spec#*:}"
+            rm -rf tmpbin/*
+            docker buildx build --platform "$platform" --target binary --output "type=local,dest=tmpbin" .
+            cp tmpbin/dot1os-ui "out/dot1os-ui-$triple"
+          done
+          cd out && sha256sum dot1os-ui-* > SHA256SUMS && cat SHA256SUMS
+
+      - name: Attest the binaries
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/dot1os-ui-*
+
+      - name: Attach the binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" out/dot1os-ui-* out/SHA256SUMS --clobber
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push multi-arch OCI image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm/v7,linux/arm64,linux/amd64,linux/mips,linux/mipsle
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.title=dot1os-ui
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the multi-arch image
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Tag and sign each architecture
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+          : > images-by-architecture.txt
+          for platform in amd64: arm64: arm:v7 mips: mipsle:; do
+            arch=${platform%%:*}
+            variant=${platform#*:}
+            tag="$VERSION-$arch$variant"
+            skopeo copy --override-os linux --override-arch "$arch" ${variant:+--override-variant "$variant"} \
+              "docker://$IMAGE:$VERSION" "docker://$IMAGE:$tag"
+            digest=$(skopeo inspect --format '{{.Digest}}' "docker://$IMAGE:$tag")
+            cosign sign --yes "$IMAGE@$digest"
+            printf '%s %s@%s\n' "$tag" "$IMAGE" "$digest" >> images-by-architecture.txt
+          done
+          cat images-by-architecture.txt
+          gh release upload "$TAG" images-by-architecture.txt --clobber
+
+      - name: Record the digest on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          printf '%s@%s\n' "$IMAGE" "$DIGEST" > image.txt
+          gh release upload "$TAG" image.txt --clobber
