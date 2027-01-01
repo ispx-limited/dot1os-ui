@@ -41,7 +41,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         cp "target/$t/release/dot1os-ui" /dot1os-ui ;; \
       mips) \
         rustup toolchain install "$MIPS_NIGHTLY" --profile minimal --component rust-src; \
-        printf '#!/bin/sh\nexec python3 -m ziglang cc -target mips-linux-musl "$@"\n' >/usr/local/bin/zcc-mips; \
+        printf '#!/bin/sh\nexec python3 -m ziglang cc -target mips-linux-musl -msoft-float "$@"\n' >/usr/local/bin/zcc-mips; \
         chmod +x /usr/local/bin/zcc-mips; \
         CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER=zcc-mips \
         CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=no" \
@@ -49,7 +49,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         cp target/mips-unknown-linux-musl/release/dot1os-ui /dot1os-ui ;; \
       mipsle) \
         rustup toolchain install "$MIPS_NIGHTLY" --profile minimal --component rust-src; \
-        printf '#!/bin/sh\nexec python3 -m ziglang cc -target mipsel-linux-musl "$@"\n' >/usr/local/bin/zcc-mipsle; \
+        printf '#!/bin/sh\nexec python3 -m ziglang cc -target mipsel-linux-musl -msoft-float "$@"\n' >/usr/local/bin/zcc-mipsle; \
         chmod +x /usr/local/bin/zcc-mipsle; \
         CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=zcc-mipsle \
         CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=no" \
