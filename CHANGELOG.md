@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/ispx-limited/dot1os-ui/compare/dot1os-ui-v0.1.1...dot1os-ui-v0.2.0) (2027-01-01)
+
+
+### Added
+
+* add extender telemetry, EasyMesh backhaul stats, and dark mode ([#6](https://github.com/ispx-limited/dot1os-ui/issues/6)) ([72a4a45](https://github.com/ispx-limited/dot1os-ui/commit/72a4a45931c57cb5495352f502536799780f5583))
+
 ## [0.1.1](https://github.com/ispx-limited/dot1os-ui/compare/dot1os-ui-v0.1.0...dot1os-ui-v0.1.1) (2027-01-01)
 
 
