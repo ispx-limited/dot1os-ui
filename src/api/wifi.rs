@@ -70,7 +70,34 @@ struct MeshStats {
 #[derive(Serialize)]
 struct MeshNode {
     id: String,
+    manufacturer: String,
+    model: String,
+    serial: String,
+    software_version: String,
+    join_state: String,
+    mesh_state: String,
+    backhaul_alid: String,
+    backhaul_mac: String,
+    backhaul_media: String,
+    backhaul_phy_mbps: String,
+    backhaul_bytes_sent: String,
+    backhaul_bytes_recv: String,
+    backhaul_packets_sent: String,
+    backhaul_packets_recv: String,
+    backhaul_signal_rcpi: String,
     radios: Vec<MeshRadio>,
+}
+
+#[derive(Serialize)]
+struct EndPointInfo {
+    path: String,
+    alias: String,
+    status: String,
+    ssid_ref: String,
+    signal_dbm: String,
+    downlink_rate: String,
+    uplink_rate: String,
+    retransmissions: String,
 }
 
 #[derive(Serialize)]
@@ -90,7 +117,11 @@ struct MeshBss {
 
 #[derive(Serialize)]
 struct MeshTopology {
+    role: String,
+    controller_id: String,
+    colocated_agent_id: String,
     stats: MeshStats,
+    endpoints: Vec<EndPointInfo>,
     devices: Vec<MeshNode>,
 }
 
@@ -259,6 +290,67 @@ pub fn get_wifi(usp: &UspBridge) -> ApiResponse {
         },
     );
 
+    let endpoints: Vec<EndPointInfo> = usp
+        .get(&[
+            "Device.WiFi.EndPoint.*.Alias",
+            "Device.WiFi.EndPoint.*.ConnectionStatus",
+            "Device.WiFi.EndPoint.*.SSIDReference",
+            "Device.WiFi.EndPoint.*.Stats.SignalStrength",
+            "Device.WiFi.EndPoint.*.Stats.LastDataDownlinkRate",
+            "Device.WiFi.EndPoint.*.Stats.LastDataUplinkRate",
+            "Device.WiFi.EndPoint.*.Stats.Retransmissions",
+        ])
+        .map(|f| {
+            group_rows(&f, "Device.WiFi.EndPoint.")
+                .into_iter()
+                .map(|(i, r)| EndPointInfo {
+                    path: format!("Device.WiFi.EndPoint.{i}."),
+                    alias: r.get("Alias").cloned().unwrap_or_default(),
+                    status: r.get("ConnectionStatus").cloned().unwrap_or_default(),
+                    ssid_ref: r.get("SSIDReference").cloned().unwrap_or_default(),
+                    signal_dbm: r.get("Stats.SignalStrength").cloned().unwrap_or_default(),
+                    downlink_rate: r
+                        .get("Stats.LastDataDownlinkRate")
+                        .cloned()
+                        .unwrap_or_default(),
+                    uplink_rate: r
+                        .get("Stats.LastDataUplinkRate")
+                        .cloned()
+                        .unwrap_or_default(),
+                    retransmissions: r.get("Stats.Retransmissions").cloned().unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mesh_meta = usp
+        .get(&[
+            "Device.WiFi.DataElements.Network.X_ISPX-CO_Role",
+            "Device.WiFi.DataElements.Network.ControllerID",
+            "Device.WiFi.DataElements.Network.ColocatedAgentID",
+            "Device.WiFi.DataElements.Network.Device.*.ID",
+            "Device.WiFi.DataElements.Network.Device.*.Manufacturer",
+            "Device.WiFi.DataElements.Network.Device.*.ManufacturerModel",
+            "Device.WiFi.DataElements.Network.Device.*.SerialNumber",
+            "Device.WiFi.DataElements.Network.Device.*.SoftwareVersion",
+            "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_JoinState",
+            "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_MeshState",
+            "Device.WiFi.DataElements.Network.Device.*.BackhaulALID",
+            "Device.WiFi.DataElements.Network.Device.*.BackhaulMACAddress",
+            "Device.WiFi.DataElements.Network.Device.*.BackhaulMediaType",
+            "Device.WiFi.DataElements.Network.Device.*.BackhaulPHYRate",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.BytesSent",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.BytesReceived",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.PacketsSent",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.PacketsReceived",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.SignalStrength",
+        ])
+        .unwrap_or_default();
+    let meta_rows: std::collections::BTreeMap<u32, std::collections::BTreeMap<String, String>> =
+        group_rows(&mesh_meta, "Device.WiFi.DataElements.Network.Device.")
+            .into_iter()
+            .collect();
+
     let mesh = fetch_section(
         usp,
         &[
@@ -311,8 +403,10 @@ pub fn get_wifi(usp: &UspBridge) -> ApiResponse {
             };
             let devices = group_rows(f, "Device.WiFi.DataElements.Network.Device.")
                 .into_iter()
-                .map(|(_, dev)| {
+                .map(|(didx, dev)| {
                     let id = dev.get("ID").cloned().unwrap_or_default();
+                    let meta = meta_rows.get(&didx);
+                    let mget = |k: &str| meta.and_then(|m| m.get(k)).cloned().unwrap_or_default();
                     let mut radios_map: std::collections::BTreeMap<String, MeshRadio> =
                         std::collections::BTreeMap::new();
                     let mut bss_map: std::collections::BTreeMap<(String, String), MeshBss> =
@@ -362,13 +456,51 @@ pub fn get_wifi(usp: &UspBridge) -> ApiResponse {
                             r.bsses.push(bss);
                         }
                     }
+                    let radios: Vec<MeshRadio> = radios_map
+                        .into_values()
+                        .filter(|r| !(r.id.starts_with("cpe-cpe-") && r.bsses.is_empty()))
+                        .collect();
                     MeshNode {
                         id,
-                        radios: radios_map.into_values().collect(),
+                        manufacturer: mget("Manufacturer"),
+                        model: mget("ManufacturerModel"),
+                        serial: mget("SerialNumber"),
+                        software_version: mget("SoftwareVersion"),
+                        join_state: mget("X_ISPX-CO_JoinState"),
+                        mesh_state: mget("X_ISPX-CO_MeshState"),
+                        backhaul_alid: mget("BackhaulALID"),
+                        backhaul_mac: mget("BackhaulMACAddress"),
+                        backhaul_media: mget("BackhaulMediaType"),
+                        backhaul_phy_mbps: mget("BackhaulPHYRate"),
+                        backhaul_bytes_sent: mget("MultiAPDevice.Backhaul.Stats.BytesSent"),
+                        backhaul_bytes_recv: mget("MultiAPDevice.Backhaul.Stats.BytesReceived"),
+                        backhaul_packets_sent: mget("MultiAPDevice.Backhaul.Stats.PacketsSent"),
+                        backhaul_packets_recv: mget("MultiAPDevice.Backhaul.Stats.PacketsReceived"),
+                        backhaul_signal_rcpi: mget("MultiAPDevice.Backhaul.Stats.SignalStrength"),
+                        radios,
                     }
                 })
                 .collect();
-            MeshTopology { stats, devices }
+            MeshTopology {
+                role: super::scalar(
+                    &mesh_meta,
+                    "Device.WiFi.DataElements.Network.X_ISPX-CO_Role",
+                )
+                .unwrap_or_default(),
+                controller_id: super::scalar(
+                    &mesh_meta,
+                    "Device.WiFi.DataElements.Network.ControllerID",
+                )
+                .unwrap_or_default(),
+                colocated_agent_id: super::scalar(
+                    &mesh_meta,
+                    "Device.WiFi.DataElements.Network.ColocatedAgentID",
+                )
+                .unwrap_or_default(),
+                stats,
+                endpoints,
+                devices,
+            }
         },
     );
 

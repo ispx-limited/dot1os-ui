@@ -247,7 +247,7 @@ function radialGauge(label, centerText, valueText, subText, segments, onClick) {
   const total = segments.reduce((a, s) => a + s.value, 0) || 1;
   let offset = 0;
   const svg = svgEl("svg", { class: "gauge-svg", viewBox: "0 0 84 84" });
-  svg.appendChild(svgEl("circle", { cx: 42, cy: 42, r, fill: "none", stroke: "#E5E7EB", "stroke-width": 8 }));
+  svg.appendChild(svgEl("circle", { cx: 42, cy: 42, r, fill: "none", stroke: "var(--chart-grid)", "stroke-width": 8 }));
   for (const seg of segments) {
     if (seg.value <= 0) continue;
     const len = (seg.value / total) * circ;
@@ -265,7 +265,7 @@ function radialGauge(label, centerText, valueText, subText, segments, onClick) {
     }));
     offset += len;
   }
-  svg.appendChild(svgEl("text", { x: 42, y: 47, "text-anchor": "middle", "font-size": 15, "font-weight": 700, fill: "#111111" }, [centerText]));
+  svg.appendChild(svgEl("text", { x: 42, y: 47, "text-anchor": "middle", "font-size": 15, "font-weight": 700, fill: "var(--neutral-900)" }, [centerText]));
   const card = el("button", { class: "gauge-card", type: "button" }, [
     svg,
     el("div", {}, [
@@ -409,7 +409,7 @@ function buildThroughputChart(points, height = 210, compact = false) {
       y1: y,
       x2: W - padR,
       y2: y,
-      stroke: "#E5E7EB",
+      stroke: "var(--chart-grid)",
       "stroke-width": 1,
       "stroke-dasharray": i === 0 ? null : "3 4",
       "stroke-opacity": i === 0 ? "1" : "0.8",
@@ -419,7 +419,7 @@ function buildThroughputChart(points, height = 210, compact = false) {
       y: y + 3.5,
       "text-anchor": "end",
       "font-size": compact ? 10 : 11,
-      fill: "#9CA3AF",
+      fill: "var(--chart-axis)",
     }, [formatRate(maxVal * ratio)]));
   }
 
@@ -464,13 +464,13 @@ function buildThroughputChart(points, height = 210, compact = false) {
         y: H - 5,
         "text-anchor": anchor,
         "font-size": compact ? 10 : 11,
-        fill: "#9CA3AF",
+        fill: "var(--chart-axis)",
       }, [formatClock(points[idx].ts)]));
     });
 
-    const line = svgEl("line", { x1: 0, y1: padT, x2: 0, y2: baseY, stroke: "#CBD5E1", "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" });
-    const rxDot = svgEl("circle", { cx: 0, cy: 0, r: 4, fill: "#FFFFFF", stroke: "#2563EB", "stroke-width": 2.25, visibility: "hidden" });
-    const txDot = svgEl("circle", { cx: 0, cy: 0, r: 4, fill: "#FFFFFF", stroke: "#E53935", "stroke-width": 2.25, visibility: "hidden" });
+    const line = svgEl("line", { x1: 0, y1: padT, x2: 0, y2: baseY, stroke: "var(--topo-edge)", "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" });
+    const rxDot = svgEl("circle", { cx: 0, cy: 0, r: 4, fill: "var(--surface-card)", stroke: "#2563EB", "stroke-width": 2.25, visibility: "hidden" });
+    const txDot = svgEl("circle", { cx: 0, cy: 0, r: 4, fill: "var(--surface-card)", stroke: "#E53935", "stroke-width": 2.25, visibility: "hidden" });
     svg.appendChild(line);
     svg.appendChild(rxDot);
     svg.appendChild(txDot);
@@ -510,7 +510,7 @@ function buildThroughputChart(points, height = 210, compact = false) {
       tip.classList.add("hidden");
     });
   } else {
-    svg.appendChild(svgEl("text", { x: padL + plotW / 2, y: padT + plotH / 2 + 4, "text-anchor": "middle", "font-size": 12.5, fill: "#9CA3AF" }, ["Collecting throughput samples..."]));
+    svg.appendChild(svgEl("text", { x: padL + plotW / 2, y: padT + plotH / 2 + 4, "text-anchor": "middle", "font-size": 12.5, fill: "var(--chart-axis)" }, ["Collecting throughput samples..."]));
   }
   wrap.appendChild(svg);
   return wrap;
@@ -538,12 +538,12 @@ function buildErrorsChart(points, height = 165) {
       y1: y,
       x2: W - padR,
       y2: y,
-      stroke: "#E5E7EB",
+      stroke: "var(--chart-grid)",
       "stroke-width": 1,
       "stroke-dasharray": i === 0 ? null : "3 4",
       "stroke-opacity": i === 0 ? "1" : "0.8",
     }));
-    svg.appendChild(svgEl("text", { x: padL - 8, y: y + 3.5, "text-anchor": "end", "font-size": 11, fill: "#9CA3AF" }, [String(Math.round(maxVal * ratio))]));
+    svg.appendChild(svgEl("text", { x: padL - 8, y: y + 3.5, "text-anchor": "end", "font-size": 11, fill: "var(--chart-axis)" }, [String(Math.round(maxVal * ratio))]));
   }
   if (points.length >= 1) {
     const slotW = plotW / points.length;
@@ -557,7 +557,7 @@ function buildErrorsChart(points, height = 165) {
         y: padT + plotH / 2 + 4,
         "text-anchor": "middle",
         "font-size": 12,
-        fill: "#9CA3AF",
+        fill: "var(--chart-axis)",
       }, ["No interface errors in this window"]));
     }
 
@@ -575,7 +575,7 @@ function buildErrorsChart(points, height = 165) {
         width: slotW,
         height: plotH,
         rx: 3,
-        fill: "rgba(17, 17, 17, 0.04)",
+        fill: "var(--chart-hover-band)",
         visibility: "hidden",
       });
       svg.appendChild(hoverBand);
@@ -607,10 +607,10 @@ function buildErrorsChart(points, height = 165) {
       const cx = padL + idx * slotW + slotW / 2;
       const anchor = pos === 0 ? "start" : pos === xTicks.length - 1 ? "end" : "middle";
       const tx = pos === 0 ? padL : pos === xTicks.length - 1 ? W - padR : cx;
-      svg.appendChild(svgEl("text", { x: tx, y: H - 5, "text-anchor": anchor, "font-size": 11, fill: "#9CA3AF" }, [formatClock(points[idx].ts)]));
+      svg.appendChild(svgEl("text", { x: tx, y: H - 5, "text-anchor": anchor, "font-size": 11, fill: "var(--chart-axis)" }, [formatClock(points[idx].ts)]));
     });
   } else {
-    svg.appendChild(svgEl("text", { x: padL + plotW / 2, y: padT + plotH / 2 + 4, "text-anchor": "middle", "font-size": 12.5, fill: "#9CA3AF" }, ["Collecting error samples..."]));
+    svg.appendChild(svgEl("text", { x: padL + plotW / 2, y: padT + plotH / 2 + 4, "text-anchor": "middle", "font-size": 12.5, fill: "var(--chart-axis)" }, ["Collecting error samples..."]));
   }
   wrap.appendChild(svg);
   return wrap;
@@ -623,10 +623,24 @@ function stopLiveTimer() {
   }
 }
 
+function pickPrimaryUplink(metrics) {
+  const list = (metrics && metrics.interfaces) || [];
+  const isUp = (i) => String(i.status || "").toLowerCase() === "up";
+  return (
+    list.find((i) => isUp(i) && i.kind === "ethernet" && String(i.alias || "").toLowerCase().includes("wan")) ||
+    list.find((i) => isUp(i) && i.upstream) ||
+    list.find((i) => isUp(i) && i.kind === "ethernet") ||
+    list.find(isUp) ||
+    list[0] ||
+    null
+  );
+}
+
 function updateTopbarWan(topo) {
+  const label = topo.wan.label || "WAN";
   const online = ["connected", "up", "bound"].includes(String(topo.wan.status || "").toLowerCase());
   document.getElementById("topbar-wan-dot").className = `mini-dot ${online ? "up" : "down"}`;
-  document.getElementById("topbar-wan-text").textContent = online ? `WAN ${topo.wan.ipv4 || "Online"}` : `WAN ${topo.wan.status || "Down"}`;
+  document.getElementById("topbar-wan-text").textContent = online ? `${label} ${topo.wan.ipv4 || "Online"}` : `${label} ${topo.wan.status || "Down"}`;
 }
 
 function openClientDrawer(c) {
@@ -709,17 +723,20 @@ async function renderDashboard(root) {
   clear(root);
 
   const d = ov.device.status === "ok" ? ov.device.data : {};
+  const isExtender = topo.wan.mode === "extender";
+  const uplinkLabel = topo.wan.label || "WAN";
   const wanOnline = ["connected", "up", "bound"].includes(String(topo.wan.status || "").toLowerCase());
-  const wanIface = (metrics.interfaces || []).find((i) => i.alias.toLowerCase() === "wan") || (metrics.interfaces || [])[0];
+  const wanIface = pickPrimaryUplink(metrics);
   const ports = topo.ethernet_ports || [];
 
   const gwCard = el("section", { class: "card" }, [
     el("div", { class: "gw-hero" }, [
-      el("div", { class: "gw-art" }, vectorIcon("router", "#111111", 44)),
+      el("div", { class: "gw-art" }, vectorIcon(isExtender ? "mesh" : "router", "var(--neutral-900)", 44)),
       el("div", {}, [
         el("div", { class: "row-inline" }, [
           el("div", { class: "gw-model", text: d.model_name || "dot1os Gateway" }),
           statusPill(wanOnline ? "Online" : topo.wan.status),
+          isExtender ? statusPill("Extender") : null,
         ]),
         el("div", { class: "gw-sub", text: `${d.friendly_name || "Home"} | ${d.software_version || "-"} | Up ${formatUptime(d.uptime_secs)}` }),
       ]),
@@ -731,17 +748,21 @@ async function renderDashboard(root) {
     }),
   ]);
 
+  const wanSub = isExtender
+    ? `${valOrDash(topo.wan.name)}${topo.wan.phy_rate_mbps ? `, ${topo.wan.phy_rate_mbps} Mbps` : ""}${topo.wan.ipv4 ? `, ${topo.wan.ipv4}` : ""}`
+    : `${valOrDash(topo.wan.ipv4)}${topo.wan.ipv6 ? ` | ${topo.wan.ipv6}` : ""}`;
   const wanCard = el("section", { class: "card" }, [
     el("div", { class: "card-header" }, [
       el("div", {}, [
-        el("h2", { text: "Internet and WAN throughput" }),
-        el("div", { class: "muted", text: `${valOrDash(topo.wan.ipv4)}${topo.wan.ipv6 ? ` | ${topo.wan.ipv6}` : ""}` }),
+        el("h2", { text: isExtender ? "Backhaul throughput" : "Internet and WAN throughput" }),
+        el("div", { class: "muted", text: wanSub }),
       ]),
       el("button", { class: "btn-link", type: "button", text: "Full graphs", onClick: () => navigate("traffic") }),
     ]),
     el("div", { class: "chart-legend", style: "margin-bottom:8px" }, [
-      el("span", { class: "legend-item" }, [el("span", { class: "mini-dot rx" }), `Down ${formatRate(wanIface ? wanIface.current_rx_bps : 0)}`]),
-      el("span", { class: "legend-item" }, [el("span", { class: "mini-dot tx" }), `Up ${formatRate(wanIface ? wanIface.current_tx_bps : 0)}`]),
+      el("span", { class: "legend-item" }, [el("span", { class: "mini-dot rx" }), `${uplinkLabel === "Backhaul" ? "RX" : "Down"} ${formatRate(wanIface ? wanIface.current_rx_bps : 0)}`]),
+      el("span", { class: "legend-item" }, [el("span", { class: "mini-dot tx" }), `${uplinkLabel === "Backhaul" ? "TX" : "Up"} ${formatRate(wanIface ? wanIface.current_tx_bps : 0)}`]),
+      wanIface ? el("span", { class: "muted", text: `(${wanIface.name})` }) : null,
     ]),
     buildThroughputChart(wanIface ? wanIface.points : [], 148, true),
   ]);
@@ -774,7 +795,7 @@ async function renderDashboard(root) {
       rssiList.length ? `${expScore}%` : "-",
       rssiList.length ? (expScore >= 85 ? "Excellent" : "Fair") : "No stations",
       `${rssiList.length} active wireless clients`,
-      [{ value: expScore || 0, color: expColor }, { value: Math.max(0, 100 - expScore), color: "#E5E7EB" }],
+      [{ value: expScore || 0, color: expColor }, { value: Math.max(0, 100 - expScore), color: "var(--chart-grid)" }],
       () => navigate("clients"),
     ),
     radialGauge(
@@ -794,7 +815,7 @@ async function renderDashboard(root) {
       totalMem > 0 ? `${memPct}%` : "-",
       totalMem > 0 ? `${Math.round((totalMem - freeMem) / 1024)} MB used` : "-",
       env ? `Flash today ${env.flash_written_today_kib || 0} KiB` : valOrDash(d.model_name),
-      [{ value: memPct, color: memPct > 85 ? "#E53935" : "#2563EB" }, { value: Math.max(0, 100 - memPct), color: "#E5E7EB" }],
+      [{ value: memPct, color: memPct > 85 ? "#E53935" : "#2563EB" }, { value: Math.max(0, 100 - memPct), color: "var(--chart-grid)" }],
       () => navigate("apps"),
     ),
   ]));
@@ -932,13 +953,13 @@ async function renderTopology(root) {
 
   const circleNode = (x, y, radius, icon, accent, title, sub, onClick) => {
     const g = svgEl("g", { class: "topo-node" });
-    g.appendChild(svgEl("circle", { class: "topo-ring", cx: x, cy: y, r: radius, fill: "#FFFFFF", stroke: accent, "stroke-width": 2 }));
+    g.appendChild(svgEl("circle", { class: "topo-ring", cx: x, cy: y, r: radius, fill: "var(--surface-card)", stroke: accent, "stroke-width": 2 }));
     const inner = vectorIcon(icon, accent, radius * 1.05);
     inner.setAttribute("x", x - radius * 0.525);
     inner.setAttribute("y", y - radius * 0.525);
     g.appendChild(inner);
-    g.appendChild(svgEl("text", { x, y: y + radius + 16, "text-anchor": "middle", "font-size": 12, "font-weight": 700, fill: "#111111" }, [title.length > 20 ? title.slice(0, 19) + "..." : title]));
-    g.appendChild(svgEl("text", { x, y: y + radius + 31, "text-anchor": "middle", "font-size": 10.5, fill: "#6B7280" }, [sub.length > 24 ? sub.slice(0, 23) + "..." : sub]));
+    g.appendChild(svgEl("text", { x, y: y + radius + 16, "text-anchor": "middle", "font-size": 12, "font-weight": 700, fill: "var(--neutral-900)" }, [title.length > 20 ? title.slice(0, 19) + "..." : title]));
+    g.appendChild(svgEl("text", { x, y: y + radius + 31, "text-anchor": "middle", "font-size": 10.5, fill: "var(--neutral-500)" }, [sub.length > 24 ? sub.slice(0, 23) + "..." : sub]));
     g.addEventListener("click", onClick);
     svg.appendChild(g);
   };
@@ -964,19 +985,20 @@ async function renderTopology(root) {
     const hy = item.cy + offsetY;
     curve(xGw + 34, midY, xHub - 26, hy, item.h.color);
     for (const cn of item.cNodes) {
-      curve(xHub + 26, hy, xLeaf - 22, cn.y + offsetY, cn.c.active ? "#CBD5E1" : "#E5E7EB", !cn.c.active);
+      curve(xHub + 26, hy, xLeaf - 22, cn.y + offsetY, cn.c.active ? "var(--topo-edge)" : "var(--neutral-200)", !cn.c.active);
     }
   }
 
-  circleNode(xNet, midY, 28, "globe", wanOnline ? "#22C55E" : "#E53935", "Internet", topo.wan.ipv4 || topo.wan.status, () => {
-    openDrawer("WAN", "Internet", [
-      kvList([["Status", topo.wan.status], ["Interface", topo.wan.name], ["IPv4", topo.wan.ipv4], ["IPv6", topo.wan.ipv6], ["Download", formatRate(topo.wan.rx_bps)], ["Upload", formatRate(topo.wan.tx_bps)]]),
+  const netLabel = topo.wan.label === "Backhaul" ? "Mesh Controller" : "Internet";
+  circleNode(xNet, midY, 28, topo.wan.label === "Backhaul" ? "mesh" : "globe", wanOnline ? "#22C55E" : "#E53935", netLabel, topo.wan.ipv4 || topo.wan.status, () => {
+    openDrawer(topo.wan.label || "WAN", netLabel, [
+      kvList([["Status", topo.wan.status], ["Link", topo.wan.name], ["IPv4", topo.wan.ipv4], ["IPv6", topo.wan.ipv6], ["PHY rate", topo.wan.phy_rate_mbps ? `${topo.wan.phy_rate_mbps} Mbps` : "-"], ["Download", formatRate(topo.wan.rx_bps)], ["Upload", formatRate(topo.wan.tx_bps)]]),
       el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Open Diagnostics", onClick: () => { state.settingsSection = "diagnostics"; navigate("settings"); } }),
     ]);
   });
 
-  circleNode(xGw, midY, 34, "router", "#E53935", topo.gateway.model || "Gateway", topo.gateway.lan_ipv4 || "-", () => {
-    openDrawer("Gateway", topo.gateway.model || "dot1os Gateway", [
+  circleNode(xGw, midY, 34, topo.gateway.role === "Extender" ? "mesh" : "router", "#E53935", topo.gateway.model || "Gateway", topo.gateway.lan_ipv4 || "-", () => {
+    openDrawer(topo.gateway.role || "Gateway", topo.gateway.model || "dot1os Gateway", [
       kvList([["Name", topo.gateway.friendly_name], ["Version", topo.gateway.software_version], ["Serial", topo.gateway.serial_number], ["Uptime", formatUptime(topo.gateway.uptime_secs)], ["LAN IPv4", topo.gateway.lan_ipv4]]),
       portStrip(topo.ethernet_ports || [], (_, idx) => { state.selectedIfaceId = `eth-${idx + 1}`; navigate("traffic"); }),
     ]);
@@ -1012,14 +1034,14 @@ async function renderDevices(root) {
   const list = [
     {
       name: d.model_name || "dot1os Gateway",
-      role: "Gateway",
+      role: topo.gateway.role || "Gateway",
       ip: topo.gateway.lan_ipv4,
       version: d.software_version,
       uptime: formatUptime(d.uptime_secs),
       clients: (topo.clients || []).filter((c) => c.active).length,
       status: "Online",
-      open: () => openDrawer("Gateway", d.model_name || "Gateway", [
-        kvList([["Friendly name", d.friendly_name], ["Serial", d.serial_number], ["Hardware", d.hardware_version], ["Software", d.software_version], ["Uptime", formatUptime(d.uptime_secs)], ["Time", d.time_status]]),
+      open: () => openDrawer(topo.gateway.role || "Gateway", d.model_name || "Gateway", [
+        kvList([["Friendly name", d.friendly_name], ["Role", topo.gateway.role || "Gateway"], ["Serial", d.serial_number], ["Hardware", d.hardware_version], ["Software", d.software_version], ["Uptime", formatUptime(d.uptime_secs)], ["Time", d.time_status]]),
         el("div", { class: "stat-label", text: "Physical ports" }),
         portStrip(topo.ethernet_ports || [], (_, idx) => { state.selectedIfaceId = `eth-${idx + 1}`; navigate("traffic"); }),
       ]),
@@ -1057,7 +1079,28 @@ async function renderDevices(root) {
   )));
 
   if (wifi.mesh.status === "ok") {
-    const st = wifi.mesh.data.stats;
+    const md = wifi.mesh.data;
+    const local = (md.devices || [])[0] || null;
+    const ep = (md.endpoints || [])[0] || null;
+    if (md.role || local || ep) {
+      const dlRate = ep && ep.downlink_rate ? `${Math.round(Number(ep.downlink_rate) / 1000)} Mbps` : (local && local.backhaul_phy_mbps ? `${local.backhaul_phy_mbps} Mbps` : "-");
+      const ulRate = ep && ep.uplink_rate ? `${Math.round(Number(ep.uplink_rate) / 1000)} Mbps` : "-";
+      const sig = ep && ep.signal_dbm
+        ? `${ep.signal_dbm} dBm${local && local.backhaul_signal_rcpi ? ` (RCPI ${local.backhaul_signal_rcpi})` : ""}`
+        : (local && local.backhaul_signal_rcpi ? `RCPI ${local.backhaul_signal_rcpi}` : "-");
+      root.appendChild(makeCard("EasyMesh link and backhaul", md.role ? statusPill(md.role) : null, el("div", { class: "diag-kv" }, [
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Mesh state" }), el("div", { class: "stat-value", text: valOrDash(local && local.mesh_state) })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Join state" }), el("div", { class: "stat-value", text: valOrDash(local && local.join_state) })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Backhaul media" }), el("div", { class: "stat-value", text: valOrDash(local && local.backhaul_media) })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Signal strength" }), el("div", { class: "stat-value", text: sig })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "PHY rate (DL / UL)" }), el("div", { class: "stat-value", text: `${dlRate} / ${ulRate}` })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Backhaul traffic (TX / RX)" }), el("div", { class: "stat-value", text: local && (local.backhaul_bytes_sent || local.backhaul_bytes_recv) ? `${formatBytes(local.backhaul_bytes_sent)} / ${formatBytes(local.backhaul_bytes_recv)}` : "-" })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Controller ID" }), el("div", { class: "mono", text: valOrDash(md.controller_id) })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Backhaul BSSID" }), el("div", { class: "mono", text: valOrDash(local && local.backhaul_mac) })]),
+      ])));
+    }
+
+    const st = md.stats;
     const attempts = Number(st.btm_attempts) || 0;
     const ok = Number(st.btm_successes) || 0;
     root.appendChild(makeCard("EasyMesh steering summary", null, el("div", { class: "diag-kv" }, [
@@ -1138,7 +1181,10 @@ async function renderTraffic(root) {
     clear(root);
 
     const ifaces = metrics.interfaces || [];
-    if (!state.selectedIfaceId && ifaces.length) state.selectedIfaceId = ifaces[0].id;
+    if (!state.selectedIfaceId && ifaces.length) {
+      const preferred = pickPrimaryUplink(metrics);
+      state.selectedIfaceId = preferred ? preferred.id : ifaces[0].id;
+    }
     const sel = ifaces.find((i) => i.id === state.selectedIfaceId) || ifaces[0];
 
     root.appendChild(el("div", { class: "row-between" }, [
@@ -1512,7 +1558,19 @@ async function renderSettingsSystem(pane) {
   }
   pane.appendChild(makeCard("Firmware slots", null, ov.firmware_slots.status === "ok" ? makeTable(["Alias", "Version", "Status", "Available"], ov.firmware_slots.data.map((f) => [f.alias, f.version, statusPill(f.status), f.available ? "Yes" : "No"])) : sectionBanner(ov.firmware_slots)));
   if (ov.leds.status === "ok" && ov.leds.data.length) {
-    pane.appendChild(makeCard("LEDs", null, makeTable(["Name", "Location", "Enabled", "Brightness", "Color"], ov.leds.data.map((l) => [l.name || l.alias, l.location, statusPill(l.enable ? "Enabled" : "Disabled"), l.brightness, l.color]))));
+    pane.appendChild(makeCard("LEDs", null, makeTable(["LED", "Status", "Brightness cap", "State"], ov.leds.data.map((l) => {
+      const color = String(l.color || "").trim().replace(/^#/, "");
+      const isOff = !color || /^0+$/.test(color);
+      const stateCell = isOff
+        ? el("span", { class: "muted", text: `Off (${color || "000000"})` })
+        : el("span", {}, [el("span", { class: "led-swatch", style: `background:#${color}` }), `#${color}`]);
+      return [
+        l.name || l.peripheral || l.alias,
+        statusPill(l.status || (l.enable ? "Enabled" : "Disabled")),
+        l.brightness ? `${l.brightness}%` : "-",
+        stateCell,
+      ];
+    }))));
   }
 }
 
@@ -1571,7 +1629,38 @@ async function renderSettingsExplorer(pane) {
   await selectPath(state.selectedPath);
 }
 
+const THEME_KEY = "dot1os-ui-theme";
+const THEME_MODES = ["system", "dark", "light"];
+
+function applyTheme(mode) {
+  const valid = THEME_MODES.includes(mode) ? mode : "system";
+  if (valid === "system") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", valid);
+  const label = `Theme: ${valid.charAt(0).toUpperCase()}${valid.slice(1)}`;
+  const t1 = document.getElementById("theme-btn");
+  const t2 = document.getElementById("auth-theme-btn");
+  if (t1) t1.textContent = label;
+  if (t2) t2.textContent = label;
+}
+
+function initTheme() {
+  let saved = "system";
+  try { saved = localStorage.getItem(THEME_KEY) || "system"; } catch {}
+  applyTheme(saved);
+  const cycle = () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "system";
+    const next = THEME_MODES[(THEME_MODES.indexOf(cur) + 1) % THEME_MODES.length];
+    try { localStorage.setItem(THEME_KEY, next); } catch {}
+    applyTheme(next);
+  };
+  const t1 = document.getElementById("theme-btn");
+  const t2 = document.getElementById("auth-theme-btn");
+  if (t1) t1.addEventListener("click", cycle);
+  if (t2) t2.addEventListener("click", cycle);
+}
+
 async function boot() {
+  initTheme();
   for (const btn of document.querySelectorAll("[data-nav]")) {
     btn.addEventListener("click", () => navigate(btn.dataset.nav));
   }
