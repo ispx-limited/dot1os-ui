@@ -59,6 +59,16 @@ fn value_type_name(code: u32) -> &'static str {
     }
 }
 
+fn instance_sort_key(path: &str) -> (u64, &str) {
+    let idx = path
+        .trim_end_matches('.')
+        .rsplit('.')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    (idx, path)
+}
+
 pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
     if !is_safe_dm_path(path) {
         return ApiResponse::err(
@@ -120,41 +130,49 @@ pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
                 })
                 .collect();
         }
+        let mut params: Vec<ParamMeta> = obj
+            .params
+            .into_iter()
+            .map(|p| ParamMeta {
+                name: p.name,
+                writable: p.writable,
+                value_type: value_type_name(p.value_type).into(),
+            })
+            .collect();
+        params.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut commands: Vec<CommandMeta> = obj
+            .commands
+            .into_iter()
+            .map(|c| CommandMeta {
+                name: c.name,
+                inputs: c.inputs,
+                outputs: c.outputs,
+                async_cmd: c.command_type == 2,
+            })
+            .collect();
+        commands.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut events: Vec<EventMeta> = obj
+            .events
+            .into_iter()
+            .map(|ev| EventMeta {
+                name: ev.name,
+                args: ev.args,
+            })
+            .collect();
+        events.sort_by(|a, b| a.name.cmp(&b.name));
+        instances.sort_by(|a, b| instance_sort_key(&a.path).cmp(&instance_sort_key(&b.path)));
         objects.push(ObjectMeta {
             path: obj.path,
             creatable: obj.creatable,
             is_multi_instance: obj.is_multi_instance,
-            params: obj
-                .params
-                .into_iter()
-                .map(|p| ParamMeta {
-                    name: p.name,
-                    writable: p.writable,
-                    value_type: value_type_name(p.value_type).into(),
-                })
-                .collect(),
-            commands: obj
-                .commands
-                .into_iter()
-                .map(|c| CommandMeta {
-                    name: c.name,
-                    inputs: c.inputs,
-                    outputs: c.outputs,
-                    async_cmd: c.command_type == 2,
-                })
-                .collect(),
-            events: obj
-                .events
-                .into_iter()
-                .map(|ev| EventMeta {
-                    name: ev.name,
-                    args: ev.args,
-                })
-                .collect(),
+            params,
+            commands,
+            events,
             unique_keys: obj.unique_keys,
             instances,
         });
     }
+    objects.sort_by(|a, b| a.path.cmp(&b.path));
 
     ApiResponse::ok(json!({
         "requested": first.requested,

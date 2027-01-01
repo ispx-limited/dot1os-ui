@@ -729,6 +729,11 @@ fn handle_connection(state: &AppState, stream: &mut (impl Read + Write), client_
         }
         ("GET", "/api/overview") => api::overview::get_overview(&state.usp),
         ("GET", "/api/metrics") => ApiResponse::ok(state.metrics.snapshot()),
+        ("GET", "/api/metrics/clients") => ApiResponse::ok(
+            state
+                .metrics
+                .clients_snapshot(req.query.get("mac").map(String::as_str)),
+        ),
         ("GET", "/api/topology") => api::topology::get_topology(&state.usp, &state.metrics),
         ("POST", "/api/overview/friendly-name") => {
             audit_log(

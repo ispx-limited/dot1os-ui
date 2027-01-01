@@ -10,6 +10,13 @@ use serde::Serialize;
 use serde_json::json;
 
 #[derive(Serialize)]
+struct TempSensor {
+    name: String,
+    value_c: String,
+    status: String,
+}
+
+#[derive(Serialize)]
 struct DeviceSummary {
     manufacturer: String,
     model_name: String,
@@ -21,6 +28,9 @@ struct DeviceSummary {
     uptime_secs: String,
     active_firmware: String,
     boot_firmware: String,
+    cpu_usage_pct: String,
+    temp_c: String,
+    temp_sensors: Vec<TempSensor>,
     mem_total_kib: String,
     mem_free_kib: String,
     time_status: String,
@@ -69,6 +79,8 @@ struct ExecEnvInfo {
     name: String,
     status: String,
     allocated_memory_kib: String,
+    allocated_disk_kib: String,
+    available_disk_kib: String,
     marked_apps: String,
     flash_wear_percent: String,
     flash_daily_budget_kib: String,
@@ -113,8 +125,12 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
             "Device.DeviceInfo.UpTime",
             "Device.DeviceInfo.ActiveFirmwareImage",
             "Device.DeviceInfo.BootFirmwareImage",
+            "Device.DeviceInfo.ProcessStatus.CPUUsage",
             "Device.DeviceInfo.MemoryStatus.Total",
             "Device.DeviceInfo.MemoryStatus.Free",
+            "Device.DeviceInfo.TemperatureStatus.TemperatureSensor.*.Name",
+            "Device.DeviceInfo.TemperatureStatus.TemperatureSensor.*.Value",
+            "Device.DeviceInfo.TemperatureStatus.TemperatureSensor.*.Status",
             "Device.Time.Status",
             "Device.Time.CurrentLocalTime",
             "Device.Time.Client.*.ServerInUse",
@@ -125,6 +141,26 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
             let ntp_server = ntp_rows
                 .iter()
                 .find_map(|(_, r)| r.get("ServerInUse").filter(|s| !s.is_empty()).cloned())
+                .unwrap_or_default();
+            let temp_sensors: Vec<TempSensor> =
+                group_rows(f, "Device.DeviceInfo.TemperatureStatus.TemperatureSensor.")
+                    .into_iter()
+                    .map(|(_, r)| TempSensor {
+                        name: r.get("Name").cloned().unwrap_or_default(),
+                        value_c: r.get("Value").cloned().unwrap_or_default(),
+                        status: r.get("Status").cloned().unwrap_or_default(),
+                    })
+                    .collect();
+            let temp_c = temp_sensors
+                .iter()
+                .filter(|s| {
+                    !s.status.eq_ignore_ascii_case("Error")
+                        && !s.status.eq_ignore_ascii_case("Disabled")
+                })
+                .filter_map(|s| s.value_c.parse::<i32>().ok())
+                .filter(|v| *v > -100 && *v < 200)
+                .max()
+                .map(|v| v.to_string())
                 .unwrap_or_default();
             DeviceSummary {
                 manufacturer: scalar(f, "Device.DeviceInfo.Manufacturer").unwrap_or_default(),
@@ -140,6 +176,10 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
                 active_firmware: scalar(f, "Device.DeviceInfo.ActiveFirmwareImage")
                     .unwrap_or_default(),
                 boot_firmware: scalar(f, "Device.DeviceInfo.BootFirmwareImage").unwrap_or_default(),
+                cpu_usage_pct: scalar(f, "Device.DeviceInfo.ProcessStatus.CPUUsage")
+                    .unwrap_or_default(),
+                temp_c,
+                temp_sensors,
                 mem_total_kib: scalar(f, "Device.DeviceInfo.MemoryStatus.Total")
                     .unwrap_or_default(),
                 mem_free_kib: scalar(f, "Device.DeviceInfo.MemoryStatus.Free").unwrap_or_default(),
@@ -336,6 +376,8 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
             "Device.SoftwareModules.ExecEnv.*.Name",
             "Device.SoftwareModules.ExecEnv.*.Status",
             "Device.SoftwareModules.ExecEnv.*.AllocatedMemory",
+            "Device.SoftwareModules.ExecEnv.*.AllocatedDiskSpace",
+            "Device.SoftwareModules.ExecEnv.*.AvailableDiskSpace",
             "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_MarkedApps",
             "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_FlashWearPercent",
             "Device.SoftwareModules.ExecEnv.*.X_ISPX-CO_FlashDailyBudgetKiB",
@@ -362,6 +404,8 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
                     name: r.get("Name").cloned().unwrap_or_default(),
                     status: r.get("Status").cloned().unwrap_or_default(),
                     allocated_memory_kib: r.get("AllocatedMemory").cloned().unwrap_or_default(),
+                    allocated_disk_kib: r.get("AllocatedDiskSpace").cloned().unwrap_or_default(),
+                    available_disk_kib: r.get("AvailableDiskSpace").cloned().unwrap_or_default(),
                     marked_apps: r.get("X_ISPX-CO_MarkedApps").cloned().unwrap_or_default(),
                     flash_wear_percent: r
                         .get("X_ISPX-CO_FlashWearPercent")

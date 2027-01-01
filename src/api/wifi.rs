@@ -1,7 +1,8 @@
 //! Wi-Fi and EasyMesh view: radios, SSIDs, AccessPoints, stations, and DataElements topology.
 
 use super::{
-    ApiResponse, fetch_section, get_str, group_rows, is_truthy, map_usp_error, parse_json_body,
+    ApiResponse, fetch_section, get_str, group_rows, is_truthy, map_usp_error, normalize_mac_laa,
+    parse_json_body, rcpi_to_dbm,
 };
 use crate::sanitize::{clean_text, is_row_path};
 use crate::usp::UspBridge;
@@ -70,10 +71,13 @@ struct MeshStats {
 #[derive(Serialize)]
 struct MeshNode {
     id: String,
+    ip_address: String,
+    hostname: String,
     manufacturer: String,
     model: String,
     serial: String,
     software_version: String,
+    uptime_secs: String,
     join_state: String,
     mesh_state: String,
     backhaul_alid: String,
@@ -85,6 +89,7 @@ struct MeshNode {
     backhaul_packets_sent: String,
     backhaul_packets_recv: String,
     backhaul_signal_rcpi: String,
+    backhaul_signal_dbm: String,
     radios: Vec<MeshRadio>,
 }
 
@@ -333,6 +338,7 @@ pub fn get_wifi(usp: &UspBridge) -> ApiResponse {
             "Device.WiFi.DataElements.Network.Device.*.ManufacturerModel",
             "Device.WiFi.DataElements.Network.Device.*.SerialNumber",
             "Device.WiFi.DataElements.Network.Device.*.SoftwareVersion",
+            "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_UpTime",
             "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_JoinState",
             "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_MeshState",
             "Device.WiFi.DataElements.Network.Device.*.BackhaulALID",
@@ -350,6 +356,53 @@ pub fn get_wifi(usp: &UspBridge) -> ApiResponse {
         group_rows(&mesh_meta, "Device.WiFi.DataElements.Network.Device.")
             .into_iter()
             .collect();
+
+    // Index known host/DHCP IPs by LAA-normalized MAC to correlate remote mesh extenders.
+    let mut host_by_norm_mac: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    if let Ok(hosts_found) = usp.get(&[
+        "Device.Hosts.Host.*.HostName",
+        "Device.Hosts.Host.*.IPAddress",
+        "Device.Hosts.Host.*.PhysAddress",
+    ]) {
+        for (_, hr) in group_rows(&hosts_found, "Device.Hosts.Host.") {
+            if let Some(mac) = hr.get("PhysAddress")
+                && !mac.is_empty()
+            {
+                let ip = hr.get("IPAddress").cloned().unwrap_or_default();
+                let hn = hr.get("HostName").cloned().unwrap_or_default();
+                host_by_norm_mac.insert(normalize_mac_laa(mac), (ip, hn));
+            }
+        }
+    }
+    if let Ok(dhcp_found) = usp.get(&[
+        "Device.DHCPv4.Server.Pool.*.Client.*.Chaddr",
+        "Device.DHCPv4.Server.Pool.*.Client.*.IPv4Address.*.IPAddress",
+    ]) {
+        for (_, pr) in group_rows(&dhcp_found, "Device.DHCPv4.Server.Pool.") {
+            let mut leases: std::collections::BTreeMap<String, (String, String)> =
+                std::collections::BTreeMap::new();
+            for (k, v) in &pr {
+                if let Some(rest) = k.strip_prefix("Client.")
+                    && let Some((cidx, sub)) = rest.split_once('.')
+                {
+                    let e = leases.entry(cidx.to_string()).or_default();
+                    if sub == "Chaddr" {
+                        e.0 = v.clone();
+                    } else if sub.ends_with(".IPAddress") && e.1.is_empty() {
+                        e.1 = v.clone();
+                    }
+                }
+            }
+            for (_, (mac, ip)) in leases {
+                if !mac.is_empty() {
+                    host_by_norm_mac
+                        .entry(normalize_mac_laa(&mac))
+                        .or_insert_with(|| (ip, String::new()));
+                }
+            }
+        }
+    }
 
     let mesh = fetch_section(
         usp,
@@ -460,23 +513,40 @@ pub fn get_wifi(usp: &UspBridge) -> ApiResponse {
                         .into_values()
                         .filter(|r| !(r.id.starts_with("cpe-cpe-") && r.bsses.is_empty()))
                         .collect();
+                    let bmac = mget("BackhaulMACAddress");
+                    let (ip_address, hostname) = host_by_norm_mac
+                        .get(&normalize_mac_laa(&id))
+                        .or_else(|| {
+                            if bmac.is_empty() {
+                                None
+                            } else {
+                                host_by_norm_mac.get(&normalize_mac_laa(&bmac))
+                            }
+                        })
+                        .cloned()
+                        .unwrap_or_default();
+                    let rcpi = mget("MultiAPDevice.Backhaul.Stats.SignalStrength");
                     MeshNode {
                         id,
+                        ip_address,
+                        hostname,
                         manufacturer: mget("Manufacturer"),
                         model: mget("ManufacturerModel"),
                         serial: mget("SerialNumber"),
                         software_version: mget("SoftwareVersion"),
+                        uptime_secs: mget("X_ISPX-CO_UpTime"),
                         join_state: mget("X_ISPX-CO_JoinState"),
                         mesh_state: mget("X_ISPX-CO_MeshState"),
                         backhaul_alid: mget("BackhaulALID"),
-                        backhaul_mac: mget("BackhaulMACAddress"),
+                        backhaul_mac: bmac,
                         backhaul_media: mget("BackhaulMediaType"),
                         backhaul_phy_mbps: mget("BackhaulPHYRate"),
                         backhaul_bytes_sent: mget("MultiAPDevice.Backhaul.Stats.BytesSent"),
                         backhaul_bytes_recv: mget("MultiAPDevice.Backhaul.Stats.BytesReceived"),
                         backhaul_packets_sent: mget("MultiAPDevice.Backhaul.Stats.PacketsSent"),
                         backhaul_packets_recv: mget("MultiAPDevice.Backhaul.Stats.PacketsReceived"),
-                        backhaul_signal_rcpi: mget("MultiAPDevice.Backhaul.Stats.SignalStrength"),
+                        backhaul_signal_dbm: rcpi_to_dbm(&rcpi),
+                        backhaul_signal_rcpi: rcpi,
                         radios,
                     }
                 })

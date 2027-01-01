@@ -8,8 +8,10 @@ const state = {
   liveTimer: null,
   topoFilter: "all",
   topoShowOffline: false,
+  topoZoom: 1,
   clientFilter: "all",
   clientSearch: "",
+  activeClientMac: "",
   settingsSection: "wifi",
   wifiTab: "networks",
   netTab: "dhcp",
@@ -20,13 +22,17 @@ const state = {
   selectedPath: "Device.",
   expandedPaths: new Set(["Device."]),
   schemaCache: new Map(),
+  explorerSearch: "",
+  explorerTab: "params",
+  explorerParamFilter: "",
+  explorerAccess: "all",
 };
 
 const VIEW_TITLES = {
   dashboard: "Dashboard",
   topology: "Topology",
-  devices: "Gateway and Mesh",
-  clients: "Client Devices",
+  devices: "Router and Wi-Fi Points",
+  clients: "Connected Devices",
   traffic: "Traffic and Errors",
   apps: "Apps and Privacy",
   settings: "Settings",
@@ -216,6 +222,7 @@ function openDrawer(subtitle, title, nodes) {
 }
 
 function closeDrawer() {
+  state.activeClientMac = "";
   document.getElementById("drawer").classList.add("hidden");
 }
 
@@ -227,11 +234,11 @@ function kvList(pairs) {
 }
 
 function portStrip(ports, onPick) {
-  if (!ports || !ports.length) return el("div", { class: "muted", text: "No ports reported." });
+  if (!ports || !ports.length) return el("div", { class: "muted", text: "No Ethernet ports reported." });
   return el("div", { class: "port-strip" }, ports.map((p, idx) => {
     const up = String(p.status).toLowerCase() === "up";
-    const label = (p.alias || p.name || `P${idx + 1}`).toUpperCase();
-    const tile = el("button", { class: `port-tile${up ? " up" : ""}`, type: "button", title: `${p.name} (${p.status})` }, [
+    const label = String(p.label || p.alias || p.name || `Port ${idx + 1}`).replace(/^cpe-/i, "").toUpperCase();
+    const tile = el("button", { class: `port-tile${up ? " up" : ""}`, type: "button", title: `${p.name || label} (${p.status})` }, [
       el("span", { class: "port-jack" }),
       el("span", { class: "port-name", text: label }),
       el("span", { class: "port-state", text: up ? "Up" : "Down" }),
@@ -644,18 +651,63 @@ function updateTopbarWan(topo) {
 }
 
 function openClientDrawer(c) {
-  openDrawer("Client Device", c.name || c.mac || "Device", [
+  const mac = String(c.mac || "").trim().toLowerCase();
+  state.activeClientMac = mac;
+  const chartSlot = el("div", { class: "stack" }, [
+    el("div", { class: "muted", text: "Loading traffic history..." }),
+  ]);
+  const trafficTotals = el("div", { class: "row-inline muted" });
+  const updateTotals = (rxB, txB, curRx, curTx) => {
+    clear(trafficTotals);
+    trafficTotals.appendChild(el("span", { class: "legend-item" }, [el("span", { class: "mini-dot rx" }), `Down ${formatRate(curRx)} (${formatBytes(rxB)} total)`]));
+    trafficTotals.appendChild(el("span", { class: "legend-item" }, [el("span", { class: "mini-dot tx" }), `Up ${formatRate(curTx)} (${formatBytes(txB)} total)`]));
+  };
+  openDrawer("Connected Device", c.name || c.mac || "Device", [
     el("div", { class: "row-inline" }, [statusPill(c.active ? "Online" : "Offline"), statusPill(c.connection), c.band ? statusPill(c.band) : null]),
     kvList([
       ["IP address", c.ip],
       ["MAC address", c.mac],
-      ["SSID", c.ssid],
+      ["Wi-Fi network", c.ssid],
       ["Band", c.band],
       ["Signal", c.signal_dbm ? `${c.signal_dbm} dBm` : "-"],
       ["Downlink PHY", c.downlink_rate],
       ["Uplink PHY", c.uplink_rate],
+      ["Total downloaded", c.has_traffic ? formatBytes(c.total_rx_bytes) : "-"],
+      ["Total uploaded", c.has_traffic ? formatBytes(c.total_tx_bytes) : "-"],
+    ]),
+    el("div", { class: "drawer-section" }, [
+      el("div", { class: "drawer-section-title", text: "Traffic (past 15 minutes)" }),
+      trafficTotals,
+      chartSlot,
     ]),
   ]);
+
+  const loadClientChart = async () => {
+    if (!mac || state.activeClientMac !== mac) return;
+    try {
+      const snap = await apiFetch(`/api/metrics/clients?mac=${encodeURIComponent(mac)}`);
+      if (state.activeClientMac !== mac) return;
+      const entry = (snap.clients || [])[0];
+      clear(chartSlot);
+      if (!entry || !(entry.points || []).length) {
+        clear(trafficTotals);
+        chartSlot.appendChild(el("div", {
+          class: "muted",
+          text: c.connection === "Wi-Fi"
+            ? "Collecting per-device traffic samples. Check back in a few seconds."
+            : "Per-device byte counters are not reported for this wired connection.",
+        }));
+        return;
+      }
+      updateTotals(entry.total_rx_bytes, entry.total_tx_bytes, entry.current_rx_bps, entry.current_tx_bps);
+      chartSlot.appendChild(buildThroughputChart(entry.points, 148, true));
+    } catch {
+      if (state.activeClientMac !== mac) return;
+      clear(chartSlot);
+      chartSlot.appendChild(el("div", { class: "muted", text: "Traffic history unavailable." }));
+    }
+  };
+  loadClientChart();
 }
 
 function applyBranding(b) {
@@ -741,9 +793,10 @@ async function renderDashboard(root) {
         el("div", { class: "gw-sub", text: `${d.friendly_name || "Home"} | ${d.software_version || "-"} | Up ${formatUptime(d.uptime_secs)}` }),
       ]),
     ]),
-    el("div", { class: "stat-label", text: "Physical ports (click a port for traffic)" }),
-    portStrip(ports, (p, idx) => {
-      state.selectedIfaceId = `eth-${idx + 1}`;
+    el("div", { class: "stat-label", text: "Ethernet ports (click a port for traffic)" }),
+    portStrip(ports, (p) => {
+      const m = String(p.path || "").match(/\.(\d+)\.$/);
+      if (m) state.selectedIfaceId = `eth-${m[1]}`;
       navigate("traffic");
     }),
   ]);
@@ -784,39 +837,69 @@ async function renderDashboard(root) {
 
   const totalMem = Number(d.mem_total_kib) || 0;
   const freeMem = Number(d.mem_free_kib) || 0;
-  const memPct = totalMem > 0 ? Math.min(100, Math.round(((totalMem - freeMem) / totalMem) * 100)) : 0;
+  const usedMem = Math.max(0, totalMem - freeMem);
+  const memPct = totalMem > 0 ? Math.min(100, Math.round((usedMem / totalMem) * 100)) : 0;
+  const cpuVal = d.cpu_usage_pct !== "" && d.cpu_usage_pct !== undefined ? Number(d.cpu_usage_pct) : NaN;
+  const hasCpu = Number.isFinite(cpuVal) && cpuVal >= 0;
+  const cpuPct = hasCpu ? Math.min(100, Math.round(cpuVal)) : 0;
+  const cpuColor = cpuPct >= 85 ? "#E53935" : cpuPct >= 65 ? "#F59E0B" : "#22C55E";
+  const tempSub = d.temp_c ? `Temp ${d.temp_c} C` : `Up ${formatUptime(d.uptime_secs)}`;
+
   const env = ov.apps.status === "ok" ? (ov.apps.data.exec_envs || [])[0] : null;
   const appUnits = ov.apps.status === "ok" ? ov.apps.data.units || [] : [];
   const markedActive = appUnits.filter((u) => u.marked && u.status === "Active");
+  const diskTotal = env ? Number(env.allocated_disk_kib) || 0 : 0;
+  const diskAvail = env ? Number(env.available_disk_kib) || 0 : 0;
+  const hasDisk = diskTotal > 0 && env.available_disk_kib !== "";
+  const diskUsed = hasDisk ? Math.max(0, diskTotal - diskAvail) : 0;
+  const diskPct = hasDisk ? Math.min(100, Math.round((diskUsed / diskTotal) * 100)) : 0;
+  const flashWear = env && env.flash_wear_percent !== "" ? Math.min(100, Math.max(0, Number(env.flash_wear_percent) || 0)) : 0;
+  const storageCenter = hasDisk ? `${diskPct}%` : (env ? `${flashWear}%` : "-");
+  const storageValue = hasDisk
+    ? `${(diskUsed / 1024).toFixed(1)} / ${(diskTotal / 1024).toFixed(0)} MB`
+    : (env ? `${flashWear}% wear` : "Not reported");
+  const storageSub = env
+    ? `Flash today ${env.flash_written_today_kib || 0} KiB`
+    : "App storage inactive";
+  const storagePct = hasDisk ? diskPct : flashWear;
+  const storageColor = storagePct >= 85 ? "#E53935" : storagePct >= 65 ? "#F59E0B" : "#7C3AED";
 
   root.appendChild(el("div", { class: "dash-gauges" }, [
     radialGauge(
-      "Wi-Fi Experience",
-      rssiList.length ? `${expScore}%` : "-",
-      rssiList.length ? (expScore >= 85 ? "Excellent" : "Fair") : "No stations",
-      `${rssiList.length} active wireless clients`,
-      [{ value: expScore || 0, color: expColor }, { value: Math.max(0, 100 - expScore), color: "var(--chart-grid)" }],
-      () => navigate("clients"),
+      "CPU Usage",
+      hasCpu ? `${cpuPct}%` : "-",
+      hasCpu ? (cpuPct >= 85 ? "High" : cpuPct >= 65 ? "Busy" : "Normal") : "Unavailable",
+      tempSub,
+      [{ value: cpuPct, color: cpuColor }, { value: Math.max(0, 100 - cpuPct), color: "var(--chart-grid)" }],
+      () => { state.settingsSection = "system"; navigate("settings"); },
     ),
     radialGauge(
-      "Client Devices",
+      "Memory",
+      totalMem > 0 ? `${memPct}%` : "-",
+      totalMem > 0 ? `${Math.round(usedMem / 1024)} / ${Math.round(totalMem / 1024)} MB` : "-",
+      totalMem > 0 ? `${Math.round(freeMem / 1024)} MB free` : valOrDash(d.model_name),
+      [{ value: memPct, color: memPct > 85 ? "#E53935" : "#2563EB" }, { value: Math.max(0, 100 - memPct), color: "var(--chart-grid)" }],
+      () => { state.settingsSection = "system"; navigate("settings"); },
+    ),
+    radialGauge(
+      "Storage and Flash",
+      storageCenter,
+      storageValue,
+      storageSub,
+      [{ value: storagePct, color: storageColor }, { value: Math.max(0, 100 - storagePct), color: "var(--chart-grid)" }],
+      () => navigate("apps"),
+    ),
+    radialGauge(
+      "Connected Devices",
       String(online.length),
       `${online.length} online`,
-      `${wiredCount} wired, ${wifi5Count} 5 GHz, ${wifi2Count} 2.4 GHz`,
+      rssiList.length ? `${wiredCount} wired, ${wifi5Count + wifi2Count} Wi-Fi, ${expScore}% signal` : `${wiredCount} wired, ${wifi5Count} 5 GHz, ${wifi2Count} 2.4 GHz`,
       [
         { value: wiredCount, color: "#2563EB" },
         { value: wifi5Count, color: "#7C3AED" },
         { value: wifi2Count, color: "#22C55E" },
       ],
       () => navigate("clients"),
-    ),
-    radialGauge(
-      "Gateway Memory",
-      totalMem > 0 ? `${memPct}%` : "-",
-      totalMem > 0 ? `${Math.round((totalMem - freeMem) / 1024)} MB used` : "-",
-      env ? `Flash today ${env.flash_written_today_kib || 0} KiB` : valOrDash(d.model_name),
-      [{ value: memPct, color: memPct > 85 ? "#E53935" : "#2563EB" }, { value: Math.max(0, 100 - memPct), color: "var(--chart-grid)" }],
-      () => navigate("apps"),
     ),
   ]));
 
@@ -862,7 +945,27 @@ async function renderDashboard(root) {
   ]));
 }
 
-/* ---------- 2. Topology (UniFi dot-grid canvas) ---------- */
+/* ---------- 2. Topology (UniFi-style card layout on dot-grid canvas) ---------- */
+
+function truncText(s, max) {
+  const str = String(s || "");
+  return str.length > max ? `${str.slice(0, max - 3)}...` : str;
+}
+
+function meshDisplayName(mn) {
+  if (mn.model) return mn.model;
+  if (mn.hostname) return mn.hostname;
+  if (mn.manufacturer) return `${mn.manufacturer} Point`;
+  return "Wi-Fi Extender";
+}
+
+function formatBackhaulBrief(mn) {
+  const parts = [];
+  if (mn.backhaul_media) parts.push(mn.backhaul_media);
+  if (mn.backhaul_phy_mbps && Number(mn.backhaul_phy_mbps) > 0) parts.push(`${mn.backhaul_phy_mbps} Mbps`);
+  if (mn.backhaul_signal_dbm) parts.push(`${mn.backhaul_signal_dbm} dBm`);
+  return parts.join(", ");
+}
 
 async function renderTopology(root) {
   const topo = await apiFetch("/api/topology");
@@ -874,7 +977,7 @@ async function renderTopology(root) {
     ["all", "All"],
     ["wired", "Wired"],
     ["wifi", "Wi-Fi"],
-    ["mesh", "Mesh"],
+    ["mesh", "Wi-Fi Points"],
   ].map(([id, label]) => el("button", {
     class: `filter-pill${state.topoFilter === id ? " active" : ""}`,
     type: "button",
@@ -883,20 +986,29 @@ async function renderTopology(root) {
   })));
   const offCheck = el("input", { type: "checkbox", checked: state.topoShowOffline });
   offCheck.addEventListener("change", () => { state.topoShowOffline = offCheck.checked; renderTopology(root); });
-  wrap.appendChild(el("div", { class: "topo-toolbar" }, [filters, el("label", { class: "check-row" }, [offCheck, "Show offline"])]));
+
+  const zoomOut = el("button", { class: "topo-zoom-btn", type: "button", text: "-", title: "Zoom out", onClick: () => { state.topoZoom = Math.max(0.65, Number((state.topoZoom - 0.1).toFixed(2))); renderTopology(root); } });
+  const zoomReset = el("button", { class: "topo-zoom-btn", type: "button", text: `${Math.round(state.topoZoom * 100)}%`, title: "Reset zoom", onClick: () => { state.topoZoom = 1; renderTopology(root); } });
+  const zoomIn = el("button", { class: "topo-zoom-btn", type: "button", text: "+", title: "Zoom in", onClick: () => { state.topoZoom = Math.min(1.5, Number((state.topoZoom + 0.1).toFixed(2))); renderTopology(root); } });
+
+  wrap.appendChild(el("div", { class: "topo-toolbar" }, [
+    filters,
+    el("label", { class: "check-row" }, [offCheck, "Show offline"]),
+    el("div", { class: "topo-zoom" }, [zoomOut, zoomReset, zoomIn]),
+  ]));
 
   const allClients = (topo.clients || []).filter((c) => state.topoShowOffline || c.active);
   const hubs = [];
   if (state.topoFilter === "all" || state.topoFilter === "wired") {
     const upPorts = (topo.ethernet_ports || []).filter((p) => String(p.status).toLowerCase() === "up").length;
     hubs.push({
-      label: "Ethernet LAN",
-      sub: `${upPorts} ports up`,
+      label: "Wired Network",
+      sub: `${upPorts} of ${(topo.ethernet_ports || []).length} ports up`,
       icon: "ethernet",
       color: "#2563EB",
       clients: allClients.filter((c) => c.connection === "Ethernet"),
-      open: () => openDrawer("Link Hub", "Ethernet LAN", [
-        kvList([["Active ports", String(upPorts)], ["LAN IPv4", topo.gateway.lan_ipv4]]),
+      open: () => openDrawer("Network", "Wired Network", [
+        kvList([["Active Ethernet ports", String(upPorts)], ["Router IP", topo.gateway.lan_ipv4]]),
         el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Open traffic graphs", onClick: () => navigate("traffic") }),
       ]),
     });
@@ -906,12 +1018,12 @@ async function renderTopology(root) {
       const bc = allClients.filter((c) => c.connection === "Wi-Fi" && (c.band === band.band || (!c.band && band === topo.wifi_bands[0])));
       hubs.push({
         label: `Wi-Fi ${band.band}`,
-        sub: `ch ${band.channel || "-"}, ${band.bandwidth || "-"}`,
+        sub: `Channel ${band.channel || "-"}, ${band.bandwidth || "-"}`,
         icon: "wifi",
         color: band.band.includes("5") ? "#7C3AED" : "#22C55E",
         clients: bc,
-        open: () => openDrawer("Wireless Band", `Wi-Fi ${band.band}`, [
-          kvList([["Status", band.status], ["Channel", band.channel], ["Bandwidth", band.bandwidth], ["SSIDs", band.ssids.join(", ")]]),
+        open: () => openDrawer("Wi-Fi Band", `Wi-Fi ${band.band}`, [
+          kvList([["Status", band.status], ["Channel", band.channel], ["Bandwidth", band.bandwidth], ["Network names", band.ssids.join(", ")]]),
           el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Configure Wi-Fi", onClick: () => { state.settingsSection = "wifi"; navigate("settings"); } }),
         ]),
       });
@@ -919,107 +1031,273 @@ async function renderTopology(root) {
   }
   if (state.topoFilter === "all" || state.topoFilter === "mesh") {
     for (const mn of (topo.mesh_nodes || []).filter((n) => !n.is_gateway)) {
+      const name = meshDisplayName(mn);
+      const bh = formatBackhaulBrief(mn);
+      const subParts = [];
+      if (mn.ip_address) subParts.push(mn.ip_address);
+      if (bh) subParts.push(bh);
+      subParts.push(`${mn.sta_total} devices`);
       hubs.push({
-        label: "Mesh Extender",
-        sub: `${mn.sta_total} clients`,
+        label: name,
+        sub: subParts.join(", "),
         icon: "mesh",
         color: "#0EA5E9",
         clients: [],
-        open: () => openDrawer("Mesh Node", "Mesh Extender", [
-          kvList([["Node ID", mn.id], ["Radios", String(mn.radio_count)], ["Clients", String(mn.sta_total)], ["SSIDs", mn.ssids.join(", ")]]),
-          el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Open Gateway and Mesh", onClick: () => navigate("devices") }),
+        open: () => openDrawer("Wi-Fi Extender", name, [
+          kvList([
+            ["Status", mn.mesh_state || "Connected"],
+            ["IP address", mn.ip_address],
+            ["Manufacturer", mn.manufacturer],
+            ["Model", mn.model],
+            ["Firmware", mn.software_version],
+            ["Uptime", mn.uptime_secs ? formatUptime(mn.uptime_secs) : "-"],
+            ["Backhaul", bh || "-"],
+            ["Radios", String(mn.radio_count)],
+            ["Connected devices", String(mn.sta_total)],
+            ["Network names", (mn.ssids || []).join(", ")],
+            ["Node ID", mn.id],
+          ]),
+          el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Open Router and Wi-Fi Points", onClick: () => navigate("devices") }),
         ]),
       });
     }
   }
 
-  const leafCount = hubs.reduce((a, h) => a + Math.max(1, h.clients.length), 0);
-  const rowGap = 76;
-  const W = 980;
-  const H = Math.max(500, leafCount * rowGap + 120);
+  const cardH = { net: 64, gw: 78, hub: 64, leaf: 52 };
+  const rowGap = 68;
+  const groupGap = 24;
+  const padTop = 36;
+  const padBot = 36;
+  const xNet = 32;
+  const wNet = 180;
+  const xGw = 282;
+  const wGw = 220;
+  const xHub = 576;
+  const wHub = 220;
+  const xLeaf = 868;
+  const wLeaf = 244;
+  const hasLeaves = hubs.some((h) => h.clients.length > 0);
+  const W = hasLeaves ? xLeaf + wLeaf + 32 : xHub + wHub + 40;
+
+  let cursor = padTop;
+  const layout = hubs.map((h, gi) => {
+    const startY = cursor;
+    const count = Math.max(1, h.clients.length);
+    const blockH = h.clients.length > 0
+      ? (h.clients.length - 1) * rowGap + cardH.leaf
+      : cardH.hub;
+    const cy = startY + blockH / 2;
+    const cNodes = h.clients.map((c, idx) => ({
+      c,
+      y: startY + idx * rowGap + cardH.leaf / 2,
+    }));
+    cursor += blockH + (gi < hubs.length - 1 ? groupGap : 0);
+    return { h, cy, cNodes, count };
+  });
+
+  const contentH = Math.max(260, cursor - padTop);
+  const H = Math.max(420, contentH + padTop + padBot);
+  const offsetY = (H - contentH) / 2 - padTop;
   const midY = H / 2;
-  const svg = svgEl("svg", { class: "topo-svg", viewBox: `0 0 ${W} ${H}` });
+
+  const svgId = `topo-${++chartSeq}`;
+  const svg = svgEl("svg", {
+    class: "topo-svg",
+    viewBox: `0 0 ${W} ${H}`,
+    style: `width:${Math.round(W * state.topoZoom)}px;max-width:${Math.max(W, Math.round(W * state.topoZoom))}px`,
+  });
+
+  const defs = svgEl("defs", {}, [
+    svgEl("filter", { id: `${svgId}-shadow`, x: "-10%", y: "-14%", width: "120%", height: "136%" }, [
+      svgEl("feDropShadow", { dx: "0", dy: "3", stdDeviation: "4", "flood-color": "#000000", "flood-opacity": "0.08" }),
+    ]),
+  ]);
+  svg.appendChild(defs);
 
   const curve = (x1, y1, x2, y2, color, dash = false) => {
-    const cx = (x1 + x2) / 2;
+    const bend = Math.max(28, (x2 - x1) * 0.5);
     svg.appendChild(svgEl("path", {
-      d: `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`,
+      d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + bend).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - bend).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`,
       fill: "none",
       stroke: color,
-      "stroke-width": 2,
-      "stroke-dasharray": dash ? "4 4" : null,
+      "stroke-width": dash ? 1.5 : 2,
+      "stroke-opacity": dash ? "0.65" : "0.72",
+      "stroke-linecap": "round",
+      "stroke-dasharray": dash ? "5 5" : null,
     }));
   };
 
-  const circleNode = (x, y, radius, icon, accent, title, sub, onClick) => {
-    const g = svgEl("g", { class: "topo-node" });
-    g.appendChild(svgEl("circle", { class: "topo-ring", cx: x, cy: y, r: radius, fill: "var(--surface-card)", stroke: accent, "stroke-width": 2 }));
-    const inner = vectorIcon(icon, accent, radius * 1.05);
-    inner.setAttribute("x", x - radius * 0.525);
-    inner.setAttribute("y", y - radius * 0.525);
+  const cardNode = (x, cy, w, h, icon, accent, title, sub, meta, onClick, isHero = false) => {
+    const y = cy - h / 2;
+    const g = svgEl("g", { class: "topo-card" });
+    const fullTip = [title, sub, meta].filter(Boolean).join(" | ");
+    g.appendChild(svgEl("title", {}, [fullTip]));
+    g.appendChild(svgEl("rect", {
+      class: "topo-card-bg",
+      x,
+      y,
+      width: w,
+      height: h,
+      rx: 12,
+      fill: "var(--surface-card)",
+      stroke: isHero ? accent : "var(--neutral-200)",
+      "stroke-width": isHero ? 1.75 : 1.25,
+      filter: `url(#${svgId}-shadow)`,
+    }));
+    // Left vertical accent pill
+    g.appendChild(svgEl("rect", {
+      x: x + 0.75,
+      y: y + 12,
+      width: 3.5,
+      height: Math.max(16, h - 24),
+      rx: 2,
+      fill: accent,
+    }));
+    // Icon container
+    const boxSize = h >= 64 ? 36 : 30;
+    const boxX = x + 14;
+    const boxY = cy - boxSize / 2;
+    g.appendChild(svgEl("rect", {
+      x: boxX,
+      y: boxY,
+      width: boxSize,
+      height: boxSize,
+      rx: 9,
+      fill: accent,
+      "fill-opacity": "0.12",
+    }));
+    const iconSize = h >= 64 ? 19 : 16;
+    const inner = vectorIcon(icon, accent, iconSize);
+    inner.setAttribute("x", boxX + (boxSize - iconSize) / 2);
+    inner.setAttribute("y", boxY + (boxSize - iconSize) / 2);
     g.appendChild(inner);
-    g.appendChild(svgEl("text", { x, y: y + radius + 16, "text-anchor": "middle", "font-size": 12, "font-weight": 700, fill: "var(--neutral-900)" }, [title.length > 20 ? title.slice(0, 19) + "..." : title]));
-    g.appendChild(svgEl("text", { x, y: y + radius + 31, "text-anchor": "middle", "font-size": 10.5, fill: "var(--neutral-500)" }, [sub.length > 24 ? sub.slice(0, 23) + "..." : sub]));
+
+    const tx = boxX + boxSize + 11;
+    const maxTitleChars = Math.floor((w - (tx - x) - 12) / 6.8);
+    const maxSubChars = Math.floor((w - (tx - x) - 12) / 6.1);
+    const hasMeta = Boolean(meta) && h >= 72;
+
+    g.appendChild(svgEl("text", {
+      x: tx,
+      y: hasMeta ? cy - 14 : cy - 4,
+      "font-size": isHero ? 13 : 12,
+      "font-weight": 700,
+      fill: "var(--neutral-900)",
+    }, [truncText(title, maxTitleChars)]));
+    g.appendChild(svgEl("text", {
+      x: tx,
+      y: hasMeta ? cy + 3 : cy + 12,
+      "font-size": 11,
+      fill: "var(--neutral-500)",
+    }, [truncText(sub || "-", maxSubChars)]));
+    if (hasMeta) {
+      g.appendChild(svgEl("text", {
+        x: tx,
+        y: cy + 19,
+        "font-size": 10.5,
+        "font-weight": 600,
+        fill: accent,
+      }, [truncText(meta, maxSubChars)]));
+    }
+
     g.addEventListener("click", onClick);
     svg.appendChild(g);
   };
 
   const wanOnline = ["connected", "up", "bound"].includes(String(topo.wan.status || "").toLowerCase());
-  const xNet = 100;
-  const xGw = 310;
-  const xHub = 560;
-  const xLeaf = 835;
-
-  let cursor = 65;
-  const layout = hubs.map((h) => {
-    const span = Math.max(1, h.clients.length) * rowGap;
-    const cy = cursor + span / 2 - rowGap / 2;
-    const cNodes = h.clients.map((c, idx) => ({ c, y: cursor + idx * rowGap }));
-    cursor += span;
-    return { h, cy, cNodes };
-  });
-  const offsetY = (H - (cursor - 65)) / 2 - 40;
-
-  curve(xNet + 28, midY, xGw - 34, midY, wanOnline ? "#22C55E" : "#E53935");
+  const wanColor = wanOnline ? "#22C55E" : "#E53935";
+  curve(xNet + wNet, midY, xGw, midY, wanColor);
   for (const item of layout) {
     const hy = item.cy + offsetY;
-    curve(xGw + 34, midY, xHub - 26, hy, item.h.color);
+    curve(xGw + wGw, midY, xHub, hy, item.h.color);
     for (const cn of item.cNodes) {
-      curve(xHub + 26, hy, xLeaf - 22, cn.y + offsetY, cn.c.active ? "var(--topo-edge)" : "var(--neutral-200)", !cn.c.active);
+      curve(xHub + wHub, hy, xLeaf, cn.y + offsetY, cn.c.active ? item.h.color : "var(--topo-edge)", !cn.c.active);
     }
   }
 
-  const netLabel = topo.wan.label === "Backhaul" ? "Mesh Controller" : "Internet";
-  circleNode(xNet, midY, 28, topo.wan.label === "Backhaul" ? "mesh" : "globe", wanOnline ? "#22C55E" : "#E53935", netLabel, topo.wan.ipv4 || topo.wan.status, () => {
-    openDrawer(topo.wan.label || "WAN", netLabel, [
-      kvList([["Status", topo.wan.status], ["Link", topo.wan.name], ["IPv4", topo.wan.ipv4], ["IPv6", topo.wan.ipv6], ["PHY rate", topo.wan.phy_rate_mbps ? `${topo.wan.phy_rate_mbps} Mbps` : "-"], ["Download", formatRate(topo.wan.rx_bps)], ["Upload", formatRate(topo.wan.tx_bps)]]),
-      el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Open Diagnostics", onClick: () => { state.settingsSection = "diagnostics"; navigate("settings"); } }),
-    ]);
-  });
+  const netLabel = topo.wan.label === "Backhaul" ? "Main Router" : "Internet";
+  cardNode(
+    xNet, midY, wNet, cardH.net,
+    topo.wan.label === "Backhaul" ? "mesh" : "globe",
+    wanColor,
+    netLabel,
+    topo.wan.ipv4 || topo.wan.status || "Offline",
+    "",
+    () => {
+      openDrawer(topo.wan.label || "WAN", netLabel, [
+        kvList([
+          ["Status", topo.wan.status],
+          ["Link", topo.wan.name],
+          ["IPv4", topo.wan.ipv4],
+          ["IPv6", topo.wan.ipv6],
+          ["PHY rate", topo.wan.phy_rate_mbps ? `${topo.wan.phy_rate_mbps} Mbps` : "-"],
+          ["Download", formatRate(topo.wan.rx_bps)],
+          ["Upload", formatRate(topo.wan.tx_bps)],
+        ]),
+        el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Open Diagnostics", onClick: () => { state.settingsSection = "diagnostics"; navigate("settings"); } }),
+      ]);
+    },
+  );
 
-  circleNode(xGw, midY, 34, topo.gateway.role === "Extender" ? "mesh" : "router", "#E53935", topo.gateway.model || "Gateway", topo.gateway.lan_ipv4 || "-", () => {
-    openDrawer(topo.gateway.role || "Gateway", topo.gateway.model || "dot1os Gateway", [
-      kvList([["Name", topo.gateway.friendly_name], ["Version", topo.gateway.software_version], ["Serial", topo.gateway.serial_number], ["Uptime", formatUptime(topo.gateway.uptime_secs)], ["LAN IPv4", topo.gateway.lan_ipv4]]),
-      portStrip(topo.ethernet_ports || [], (_, idx) => { state.selectedIfaceId = `eth-${idx + 1}`; navigate("traffic"); }),
-    ]);
-  });
+  const gwTitle = topo.gateway.model || topo.gateway.friendly_name || "Router";
+  const gwSub = topo.gateway.lan_ipv4 || "-";
+  const gwMeta = `Down ${formatRate(topo.wan.rx_bps)}, Up ${formatRate(topo.wan.tx_bps)}`;
+  cardNode(
+    xGw, midY, wGw, cardH.gw,
+    topo.gateway.role === "Extender" ? "mesh" : "router",
+    "#E53935",
+    gwTitle,
+    gwSub,
+    gwMeta,
+    () => {
+      openDrawer(topo.gateway.role === "Extender" ? "Wi-Fi Extender" : "Router", gwTitle, [
+        kvList([
+          ["Name", topo.gateway.friendly_name],
+          ["Version", topo.gateway.software_version],
+          ["Serial", topo.gateway.serial_number],
+          ["Uptime", formatUptime(topo.gateway.uptime_secs)],
+          ["LAN IPv4", topo.gateway.lan_ipv4],
+        ]),
+        portStrip(topo.ethernet_ports || [], (p) => {
+          const m = String(p.path || "").match(/\.(\d+)\.$/);
+          if (m) state.selectedIfaceId = `eth-${m[1]}`;
+          navigate("traffic");
+        }),
+      ]);
+    },
+    true,
+  );
 
   for (const item of layout) {
     const hy = item.cy + offsetY;
-    circleNode(xHub, hy, 26, item.h.icon, item.h.color, item.h.label, item.h.sub, item.h.open);
+    cardNode(xHub, hy, wHub, cardH.hub, item.h.icon, item.h.color, item.h.label, item.h.sub, "", item.h.open);
     for (const cn of item.cNodes) {
       const c = cn.c;
       const accent = !c.active ? "#9CA3AF" : c.connection === "Wi-Fi" ? item.h.color : "#2563EB";
-      const sub = c.connection === "Wi-Fi" && c.signal_dbm ? `${c.signal_dbm} dBm` : (c.ip || c.mac);
-      circleNode(xLeaf, cn.y + offsetY, 22, deviceKind(c.name), accent, c.name || c.mac || "Device", sub, () => openClientDrawer(c));
+      const subParts = [];
+      if (c.ip) subParts.push(c.ip);
+      if (c.connection === "Wi-Fi" && c.signal_dbm) subParts.push(`${c.signal_dbm} dBm`);
+      if (c.has_traffic && (c.rx_bps > 0 || c.tx_bps > 0)) subParts.push(`${formatRate(c.rx_bps)}`);
+      cardNode(
+        xLeaf,
+        cn.y + offsetY,
+        wLeaf,
+        cardH.leaf,
+        deviceKind(c.name),
+        accent,
+        c.name || c.mac || "Device",
+        subParts.join(", ") || c.mac,
+        "",
+        () => openClientDrawer(c),
+      );
     }
   }
 
-  wrap.appendChild(svg);
+  wrap.appendChild(el("div", { class: "topo-canvas" }, [svg]));
   root.appendChild(wrap);
 }
 
-/* ---------- 3. Gateway and Mesh ---------- */
+/* ---------- 3. Router and Wi-Fi Points ---------- */
 
 async function renderDevices(root) {
   const [ov, topo, wifi] = await Promise.all([
@@ -1031,45 +1309,75 @@ async function renderDevices(root) {
   clear(root);
 
   const d = ov.device.status === "ok" ? ov.device.data : {};
+  const gwRole = topo.gateway.role === "Extender" ? "Wi-Fi Extender" : (topo.gateway.role === "Controller" ? "Main Router" : "Router");
+  const remotes = (topo.mesh_nodes || []).filter((n) => !n.is_gateway);
   const list = [
     {
-      name: d.model_name || "dot1os Gateway",
-      role: topo.gateway.role || "Gateway",
+      name: d.model_name || "Main Router",
+      role: gwRole,
       ip: topo.gateway.lan_ipv4,
       version: d.software_version,
       uptime: formatUptime(d.uptime_secs),
+      backhaul: topo.gateway.role === "Extender" ? `${valOrDash(topo.wan.name)}${topo.wan.phy_rate_mbps ? `, ${topo.wan.phy_rate_mbps} Mbps` : ""}` : "Main uplink",
       clients: (topo.clients || []).filter((c) => c.active).length,
       status: "Online",
-      open: () => openDrawer(topo.gateway.role || "Gateway", d.model_name || "Gateway", [
-        kvList([["Friendly name", d.friendly_name], ["Role", topo.gateway.role || "Gateway"], ["Serial", d.serial_number], ["Hardware", d.hardware_version], ["Software", d.software_version], ["Uptime", formatUptime(d.uptime_secs)], ["Time", d.time_status]]),
-        el("div", { class: "stat-label", text: "Physical ports" }),
-        portStrip(topo.ethernet_ports || [], (_, idx) => { state.selectedIfaceId = `eth-${idx + 1}`; navigate("traffic"); }),
+      isRouter: topo.gateway.role !== "Extender",
+      open: () => openDrawer(gwRole, d.model_name || "Router", [
+        kvList([["Name", d.friendly_name], ["Role", gwRole], ["Manufacturer", d.manufacturer], ["Serial", d.serial_number], ["Hardware", d.hardware_version], ["Software", d.software_version], ["Uptime", formatUptime(d.uptime_secs)], ["Time", d.time_status]]),
+        el("div", { class: "stat-label", text: "Ethernet ports" }),
+        portStrip(topo.ethernet_ports || [], (p) => {
+          const m = String(p.path || "").match(/\.(\d+)\.$/);
+          if (m) state.selectedIfaceId = `eth-${m[1]}`;
+          navigate("traffic");
+        }),
       ]),
     },
-    ...(topo.mesh_nodes || []).filter((n) => !n.is_gateway).map((mn) => ({
-      name: mn.id,
-      role: "Mesh Extender",
-      ip: "-",
-      version: "-",
-      uptime: "-",
-      clients: mn.sta_total,
-      status: "Online",
-      open: () => openDrawer("Mesh Extender", mn.id, [
-        kvList([["Radios", String(mn.radio_count)], ["Connected clients", String(mn.sta_total)], ["SSIDs", mn.ssids.join(", ")]]),
-      ]),
-    })),
+    ...remotes.map((mn) => {
+      const displayName = meshDisplayName(mn);
+      const bh = formatBackhaulBrief(mn) || "-";
+      return {
+        name: displayName,
+        role: "Wi-Fi Extender",
+        ip: mn.ip_address || "-",
+        version: mn.software_version || "-",
+        uptime: mn.uptime_secs ? formatUptime(mn.uptime_secs) : "-",
+        backhaul: bh,
+        clients: mn.sta_total,
+        status: mn.mesh_state || "Connected",
+        isRouter: false,
+        open: () => openDrawer("Wi-Fi Extender", displayName, [
+          kvList([
+            ["Status", mn.mesh_state || "Connected"],
+            ["IP address", mn.ip_address],
+            ["Hostname", mn.hostname],
+            ["Manufacturer", mn.manufacturer],
+            ["Model", mn.model],
+            ["Serial", mn.serial],
+            ["Software", mn.software_version],
+            ["Uptime", mn.uptime_secs ? formatUptime(mn.uptime_secs) : "-"],
+            ["Backhaul", bh],
+            ["Backhaul traffic (TX / RX)", (mn.backhaul_bytes_sent && mn.backhaul_bytes_sent !== "0") || (mn.backhaul_bytes_recv && mn.backhaul_bytes_recv !== "0") ? `${formatBytes(mn.backhaul_bytes_sent)} / ${formatBytes(mn.backhaul_bytes_recv)}` : "-"],
+            ["Radios", String(mn.radio_count)],
+            ["Connected devices", String(mn.sta_total)],
+            ["Network names", (mn.ssids || []).join(", ")],
+            ["Node ID", mn.id],
+          ]),
+        ]),
+      };
+    }),
   ];
 
-  root.appendChild(makeCard("Infrastructure devices", el("span", { class: "muted", text: `${list.length} device(s)` }), makeTable(
-    ["Device", "Role", "Status", "IP address", "Version", "Uptime", "Clients"],
+  root.appendChild(makeCard("Router and Wi-Fi Points", el("span", { class: "muted", text: `${list.length} device(s)` }), makeTable(
+    ["Device", "Role", "Status", "IP address", "Backhaul", "Version", "Uptime", "Devices"],
     list.map((row) => [
       el("div", { class: "entity-cell" }, [
-        el("span", { class: "entity-icon" }, vectorIcon(row.role === "Gateway" ? "router" : "mesh")),
+        el("span", { class: "entity-icon" }, vectorIcon(row.isRouter ? "router" : "mesh")),
         el("span", { class: "entity-name", text: row.name }),
       ]),
       row.role,
       statusPill(row.status),
       el("span", { class: "mono", text: valOrDash(row.ip) }),
+      row.backhaul,
       row.version,
       row.uptime,
       String(row.clients),
@@ -1080,42 +1388,74 @@ async function renderDevices(root) {
 
   if (wifi.mesh.status === "ok") {
     const md = wifi.mesh.data;
+    const isAgent = String(md.role || "").toLowerCase() === "agent";
     const local = (md.devices || [])[0] || null;
     const ep = (md.endpoints || [])[0] || null;
-    if (md.role || local || ep) {
-      const dlRate = ep && ep.downlink_rate ? `${Math.round(Number(ep.downlink_rate) / 1000)} Mbps` : (local && local.backhaul_phy_mbps ? `${local.backhaul_phy_mbps} Mbps` : "-");
+
+    if (isAgent && (local || ep)) {
+      const dlRate = ep && ep.downlink_rate ? `${Math.round(Number(ep.downlink_rate) / 1000)} Mbps` : (local && local.backhaul_phy_mbps && Number(local.backhaul_phy_mbps) > 0 ? `${local.backhaul_phy_mbps} Mbps` : "-");
       const ulRate = ep && ep.uplink_rate ? `${Math.round(Number(ep.uplink_rate) / 1000)} Mbps` : "-";
       const sig = ep && ep.signal_dbm
-        ? `${ep.signal_dbm} dBm${local && local.backhaul_signal_rcpi ? ` (RCPI ${local.backhaul_signal_rcpi})` : ""}`
-        : (local && local.backhaul_signal_rcpi ? `RCPI ${local.backhaul_signal_rcpi}` : "-");
-      root.appendChild(makeCard("EasyMesh link and backhaul", md.role ? statusPill(md.role) : null, el("div", { class: "diag-kv" }, [
-        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Mesh state" }), el("div", { class: "stat-value", text: valOrDash(local && local.mesh_state) })]),
-        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Join state" }), el("div", { class: "stat-value", text: valOrDash(local && local.join_state) })]),
-        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Backhaul media" }), el("div", { class: "stat-value", text: valOrDash(local && local.backhaul_media) })]),
+        ? `${ep.signal_dbm} dBm`
+        : (local && local.backhaul_signal_dbm ? `${local.backhaul_signal_dbm} dBm` : "-");
+      root.appendChild(makeCard("Backhaul connection", statusPill(local && local.mesh_state ? local.mesh_state : "Connected"), el("div", { class: "diag-kv" }, [
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Connection state" }), el("div", { class: "stat-value", text: valOrDash(local && local.mesh_state) })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Link type" }), el("div", { class: "stat-value", text: valOrDash(local && local.backhaul_media) })]),
         el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Signal strength" }), el("div", { class: "stat-value", text: sig })]),
-        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "PHY rate (DL / UL)" }), el("div", { class: "stat-value", text: `${dlRate} / ${ulRate}` })]),
-        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Backhaul traffic (TX / RX)" }), el("div", { class: "stat-value", text: local && (local.backhaul_bytes_sent || local.backhaul_bytes_recv) ? `${formatBytes(local.backhaul_bytes_sent)} / ${formatBytes(local.backhaul_bytes_recv)}` : "-" })]),
-        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Controller ID" }), el("div", { class: "mono", text: valOrDash(md.controller_id) })]),
-        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Backhaul BSSID" }), el("div", { class: "mono", text: valOrDash(local && local.backhaul_mac) })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Link speed (DL / UL)" }), el("div", { class: "stat-value", text: `${dlRate} / ${ulRate}` })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Traffic (TX / RX)" }), el("div", { class: "stat-value", text: local && (local.backhaul_bytes_sent || local.backhaul_bytes_recv) ? `${formatBytes(local.backhaul_bytes_sent)} / ${formatBytes(local.backhaul_bytes_recv)}` : "-" })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Main router ID" }), el("div", { class: "mono", text: valOrDash(md.controller_id) })]),
       ])));
+    } else if (md.role) {
+      root.appendChild(makeCard("Mesh Wi-Fi summary", statusPill(remotes.length ? "Active" : "Ready"), el("div", { class: "diag-kv" }, [
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Role" }), el("div", { class: "stat-value", text: md.role === "Controller" ? "Main Router" : md.role })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Wi-Fi Extenders" }), el("div", { class: "stat-value", text: String(remotes.length) })]),
+        el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Mesh network ID" }), el("div", { class: "mono", text: valOrDash(md.controller_id) })]),
+      ])));
+      if (remotes.length) {
+        root.appendChild(el("div", { class: "mesh-grid" }, remotes.map((mn) => {
+          const name = meshDisplayName(mn);
+          const bh = formatBackhaulBrief(mn) || "Waiting for details";
+          return el("div", { class: "card stack" }, [
+            el("div", { class: "mesh-card-head" }, [
+              el("div", { class: "entity-cell" }, [
+                el("span", { class: "entity-icon" }, vectorIcon("mesh")),
+                el("div", {}, [
+                  el("div", { class: "entity-name", text: name }),
+                  el("div", { class: "entity-sub mono", text: mn.id }),
+                ]),
+              ]),
+              statusPill(mn.mesh_state || "Connected"),
+            ]),
+            kvList([
+              ["IP address", mn.ip_address],
+              ["Manufacturer", mn.manufacturer],
+              ["Model", mn.model],
+              ["Uptime", mn.uptime_secs ? formatUptime(mn.uptime_secs) : "-"],
+              ["Backhaul", bh],
+              ["Connected devices", String(mn.sta_total)],
+            ]),
+          ]);
+        })));
+      }
     }
 
     const st = md.stats;
     const attempts = Number(st.btm_attempts) || 0;
     const ok = Number(st.btm_successes) || 0;
-    root.appendChild(makeCard("EasyMesh steering summary", null, el("div", { class: "diag-kv" }, [
-      el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "BTM success rate" }), el("div", { class: "stat-value", text: attempts ? `${Math.round((ok / attempts) * 100)}%` : "-" })]),
-      el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "BTM attempts" }), el("div", { class: "stat-value", text: `${ok} / ${attempts}` })]),
-      el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Blacklist steers" }), el("div", { class: "stat-value", text: `${st.blacklist_successes || 0} / ${st.blacklist_attempts || 0}` })]),
+    root.appendChild(makeCard("Automatic Wi-Fi roaming", null, el("div", { class: "diag-kv" }, [
+      el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Success rate" }), el("div", { class: "stat-value", text: attempts ? `${Math.round((ok / attempts) * 100)}%` : "-" })]),
+      el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Roaming moves" }), el("div", { class: "stat-value", text: `${ok} / ${attempts}` })]),
+      el("div", { class: "diag-kv-item" }, [el("div", { class: "stat-label", text: "Fallback steers" }), el("div", { class: "stat-value", text: `${st.blacklist_successes || 0} / ${st.blacklist_attempts || 0}` })]),
     ])));
   }
 }
 
-/* ---------- 4. Client Devices ---------- */
+/* ---------- 4. Connected Devices ---------- */
 
 async function renderClients(root) {
-  const topo = await apiFetch("/api/topology");
-  updateTopbarWan(topo);
+  let latestTopo = await apiFetch("/api/topology");
+  updateTopbarWan(latestTopo);
   clear(root);
 
   const search = el("input", { class: "search-input", type: "search", placeholder: "Search name, IP, or MAC", value: state.clientSearch });
@@ -1124,7 +1464,7 @@ async function renderClients(root) {
 
   const draw = () => {
     const q = state.clientSearch.trim().toLowerCase();
-    visible = (topo.clients || []).filter((c) => {
+    visible = (latestTopo.clients || []).filter((c) => {
       if (state.clientFilter === "online" && !c.active) return false;
       if (state.clientFilter === "wifi" && c.connection !== "Wi-Fi") return false;
       if (state.clientFilter === "wired" && c.connection !== "Ethernet") return false;
@@ -1135,7 +1475,7 @@ async function renderClients(root) {
     });
     clear(slot);
     slot.appendChild(makeTable(
-      ["Device", "Status", "IP address", "Connection", "Signal", "PHY Rate (DL / UL)", "MAC"],
+      ["Device", "Status", "IP address", "Connection", "Signal", "Traffic (Down / Up)", "PHY Rate", "MAC"],
       visible.map((c) => [
         el("div", { class: "entity-cell" }, [
           el("span", { class: "entity-icon" }, vectorIcon(deviceKind(c.name))),
@@ -1145,10 +1485,16 @@ async function renderClients(root) {
         el("span", { class: "mono", text: valOrDash(c.ip) }),
         statusPill(c.band || c.connection),
         c.connection === "Wi-Fi" ? signalWidget(c.signal_dbm) : "-",
+        c.has_traffic
+          ? el("div", {}, [
+            el("div", { text: `${formatRate(c.rx_bps)} / ${formatRate(c.tx_bps)}` }),
+            el("div", { class: "entity-sub", text: `${formatBytes(c.total_rx_bytes)} / ${formatBytes(c.total_tx_bytes)}` }),
+          ])
+          : "-",
         c.connection === "Wi-Fi" && (c.downlink_rate || c.uplink_rate) ? `${valOrDash(c.downlink_rate)} / ${valOrDash(c.uplink_rate)}` : "-",
         el("span", { class: "mono", text: valOrDash(c.mac) }),
       ]),
-      "No matching clients.",
+      "No matching devices.",
       (idx) => openClientDrawer(visible[idx]),
     ));
   };
@@ -1165,11 +1511,25 @@ async function renderClients(root) {
     class: `filter-pill${state.clientFilter === id ? " active" : ""}`,
     type: "button",
     text: label,
-    onClick: () => { state.clientFilter = id; renderClients(root); },
+    onClick: () => { state.clientFilter = id; draw(); for (const b of filters.querySelectorAll("button")) b.classList.toggle("active", b.textContent === label); },
   })));
 
   draw();
-  root.appendChild(makeCard("Client devices", el("div", { class: "row-inline" }, [filters, search]), slot));
+  root.appendChild(makeCard("Connected devices (click a device for traffic graph)", el("div", { class: "row-inline" }, [filters, search]), slot));
+
+  state.liveTimer = setInterval(async () => {
+    if (state.view !== "clients") return;
+    try {
+      latestTopo = await apiFetch("/api/topology");
+      if (state.view !== "clients") return;
+      updateTopbarWan(latestTopo);
+      draw();
+      if (state.activeClientMac && !document.getElementById("drawer").classList.contains("hidden")) {
+        const current = (latestTopo.clients || []).find((c) => String(c.mac || "").toLowerCase() === state.activeClientMac);
+        if (current) openClientDrawer(current);
+      }
+    } catch {}
+  }, 5000);
 }
 
 /* ---------- 5. Traffic and Errors (15-min live charts) ---------- */
@@ -1216,7 +1576,11 @@ async function renderTraffic(root) {
     }
 
     if (net.interfaces.status === "ok") {
-      root.appendChild(makeCard("Physical ports", null, portStrip(net.interfaces.data, (_, idx) => { state.selectedIfaceId = `eth-${idx + 1}`; draw(); })));
+      root.appendChild(makeCard("Ethernet ports", null, portStrip(net.interfaces.data, (p) => {
+        const m = String(p.path || "").match(/\.(\d+)\.$/);
+        if (m) state.selectedIfaceId = `eth-${m[1]}`;
+        draw();
+      })));
     }
   }
   await draw();
@@ -1299,7 +1663,7 @@ async function renderSettings(root) {
       onClick: () => { state.settingsSection = id; renderSettings(root); },
     })),
   ]);
-  const pane = el("div", { class: "settings-pane" });
+  const pane = el("div", { class: `settings-pane${state.settingsSection === "explorer" ? " wide" : ""}` });
   root.appendChild(el("div", { class: "settings-shell" }, [nav, pane]));
 
   const sec = state.settingsSection;
@@ -1336,7 +1700,7 @@ async function renderSettingsWifi(pane) {
       const isoIn = el("input", { type: "checkbox", checked: n.isolation });
       const form = el("form", {
         class: "form-grid hidden",
-        style: "border-top:1px solid #E5E7EB;padding-top:12px",
+        style: "border-top:1px solid var(--neutral-200);padding-top:12px",
         onSubmit: async (e) => {
           e.preventDefault();
           try {
@@ -1554,7 +1918,19 @@ async function renderSettingsSystem(pane) {
     const d = ov.device.data;
     const nameIn = el("input", { type: "text", maxlength: "32", value: d.friendly_name || "" });
     pane.appendChild(makeCard("Gateway name", null, el("form", { class: "row-inline", onSubmit: async (e) => { e.preventDefault(); try { await apiFetch("/api/overview/friendly-name", { method: "POST", body: { friendly_name: nameIn.value } }); toast("Saved."); } catch (err) { toast(err.message, "err"); } } }, [nameIn, el("button", { class: "btn btn-primary btn-sm", type: "submit", text: "Save" })])));
-    pane.appendChild(makeCard("Device identity", null, kvList([["Manufacturer", d.manufacturer], ["Model", d.model_name], ["Serial", d.serial_number], ["Hardware", d.hardware_version], ["Software", d.software_version], ["Time", `${valOrDash(d.time_status)} (${valOrDash(d.ntp_server)})`]])));
+    const idPairs = [
+      ["Manufacturer", d.manufacturer],
+      ["Model", d.model_name],
+      ["Serial", d.serial_number],
+      ["Hardware", d.hardware_version],
+      ["Software", d.software_version],
+      ["CPU usage", d.cpu_usage_pct !== "" && d.cpu_usage_pct !== undefined ? `${d.cpu_usage_pct}%` : "-"],
+      ["Time", `${valOrDash(d.time_status)} (${valOrDash(d.ntp_server)})`],
+    ];
+    for (const s of d.temp_sensors || []) {
+      idPairs.push([`Temp: ${s.name || "Sensor"}`, s.value_c ? `${s.value_c} C` : "-"]);
+    }
+    pane.appendChild(makeCard("Device identity", null, kvList(idPairs)));
   }
   pane.appendChild(makeCard("Firmware slots", null, ov.firmware_slots.status === "ok" ? makeTable(["Alias", "Version", "Status", "Available"], ov.firmware_slots.data.map((f) => [f.alias, f.version, statusPill(f.status), f.available ? "Yes" : "No"])) : sectionBanner(ov.firmware_slots)));
   if (ov.leds.status === "ok" && ov.leds.data.length) {
@@ -1581,12 +1957,176 @@ async function fetchSchema(path) {
   return data;
 }
 
+function chevronIcon(open) {
+  return svgEl("svg", { viewBox: "0 0 16 16", width: 12, height: 12, fill: "none", stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round" }, [
+    open ? svgEl("path", { d: "M4 6l4 4 4-4" }) : svgEl("path", { d: "M6 4l4 4-4 4" }),
+  ]);
+}
+
+function shortNodeName(path) {
+  if (path === "Device.") return "Device.";
+  const segs = path.split(".").filter(Boolean);
+  return segs.length ? segs[segs.length - 1] : path;
+}
+
+function copyText(text, label = "Copied.") {
+  if (!navigator.clipboard) { toast("Copy unavailable.", "err"); return; }
+  navigator.clipboard.writeText(text).then(() => toast(label)).catch(() => toast("Copy failed.", "err"));
+}
+
 async function renderSettingsExplorer(pane) {
+  const bar = el("div", { class: "explorer-bar" });
+  const crumbs = el("div", { class: "breadcrumbs" });
+  const barActions = el("div", { class: "row-inline" }, [
+    el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Copy path", onClick: () => copyText(state.selectedPath, "Path copied.") }),
+    el("button", { class: "btn btn-secondary btn-sm", type: "button", text: "Reload", onClick: () => { state.schemaCache.clear(); selectPath(state.selectedPath); } }),
+  ]);
+  bar.appendChild(crumbs);
+  bar.appendChild(barActions);
+
+  const treeSearch = el("input", { class: "search-input", type: "search", placeholder: "Filter loaded tree...", value: state.explorerSearch });
   const treePanel = el("div", { class: "tree-panel" });
   const detailPanel = el("div", { class: "stack" });
+  const detailHeadMeta = el("div", { class: "explorer-meta" });
+
+  let currentObj = null;
+  let currentValMap = new Map();
+
+  const drawCrumbs = () => {
+    clear(crumbs);
+    const parts = state.selectedPath.split(".").filter(Boolean);
+    let acc = "";
+    parts.forEach((seg, idx) => {
+      acc += `${seg}.`;
+      const target = acc;
+      if (idx > 0) crumbs.appendChild(el("span", { class: "crumb-sep", text: "/" }));
+      crumbs.appendChild(el("button", {
+        class: `crumb-btn${target === state.selectedPath ? " active" : ""}`,
+        type: "button",
+        text: seg,
+        onClick: () => selectPath(target),
+      }));
+    });
+  };
+
+  const renderDetail = () => {
+    clear(detailPanel);
+    clear(detailHeadMeta);
+    detailHeadMeta.appendChild(el("span", { class: "pill pill-info", text: "Read-only" }));
+    if (!currentObj) {
+      detailPanel.appendChild(el("div", { class: "muted", text: "Select an object from the tree to inspect its parameters, instances, commands, and events." }));
+      return;
+    }
+    const obj = currentObj;
+    const pCount = (obj.params || []).length;
+    const iCount = (obj.instances || []).length;
+    const cCount = (obj.commands || []).length;
+    const eCount = (obj.events || []).length;
+    if (obj.is_multi_instance) detailHeadMeta.appendChild(el("span", { class: "pill pill-accent", text: "Table" }));
+    detailHeadMeta.appendChild(el("span", { class: "muted", text: `${pCount} params, ${iCount} instances, ${cCount} commands, ${eCount} events` }));
+
+    const tabs = [
+      ["params", `Parameters (${pCount})`],
+      ["instances", `Instances (${iCount})`],
+      ["commands", `Commands (${cCount})`],
+      ["events", `Events (${eCount})`],
+    ];
+    if (!tabs.some(([id]) => id === state.explorerTab)) state.explorerTab = "params";
+    if (state.explorerTab === "params" && !pCount && iCount) state.explorerTab = "instances";
+
+    detailPanel.appendChild(el("div", { class: "tab-bar" }, tabs.map(([id, label]) => el("button", {
+      class: `tab-btn${state.explorerTab === id ? " active" : ""}`,
+      type: "button",
+      text: label,
+      onClick: () => { state.explorerTab = id; renderDetail(); },
+    }))));
+
+    if (state.explorerTab === "params") {
+      const pSearch = el("input", { class: "search-input", type: "search", placeholder: "Filter parameters...", value: state.explorerParamFilter });
+      const tableSlot = el("div", {});
+      const drawParams = () => {
+        const q = state.explorerParamFilter.trim().toLowerCase();
+        const rows = (obj.params || []).filter((p) => {
+          if (state.explorerAccess === "rw" && !p.writable) return false;
+          if (state.explorerAccess === "ro" && p.writable) return false;
+          if (q && !p.name.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        clear(tableSlot);
+        tableSlot.appendChild(makeTable(
+          ["Parameter", "Type", "Access", "Value"],
+          rows.map((p) => {
+            const v = currentValMap.get(`${state.selectedPath}${p.name}`);
+            const valueCell = v
+              ? (v.redacted
+                ? el("span", { class: "pill pill-warn", text: "Redacted" })
+                : el("span", {
+                  class: "mono val-copy",
+                  title: "Click to copy value",
+                  text: valOrDash(v.value),
+                  onClick: () => copyText(String(v.value ?? ""), "Value copied."),
+                }))
+              : el("span", { class: "muted", text: "-" });
+            return [
+              el("span", { class: "mono", text: p.name }),
+              el("span", { class: "pill", text: p.value_type }),
+              p.writable ? el("span", { class: "pill pill-ok", text: "RW" }) : el("span", { class: "pill", text: "RO" }),
+              valueCell,
+            ];
+          }),
+          "No parameters match this filter.",
+        ));
+      };
+      pSearch.addEventListener("input", () => { state.explorerParamFilter = pSearch.value; drawParams(); });
+      const accessPills = el("div", { class: "pill-bar" }, [
+        ["all", "All"],
+        ["rw", "R/W"],
+        ["ro", "RO"],
+      ].map(([id, label]) => el("button", {
+        class: `filter-pill${state.explorerAccess === id ? " active" : ""}`,
+        type: "button",
+        text: label,
+        onClick: () => { state.explorerAccess = id; renderDetail(); },
+      })));
+      drawParams();
+      detailPanel.appendChild(el("div", { class: "row-between" }, [pSearch, accessPills]));
+      detailPanel.appendChild(tableSlot);
+    } else if (state.explorerTab === "instances") {
+      detailPanel.appendChild(makeTable(
+        ["Instance path", "Keys"],
+        (obj.instances || []).map((inst) => [
+          el("button", { class: "tree-label", type: "button", text: inst.path, onClick: () => selectPath(inst.path) }),
+          (inst.keys || []).map(([k, v]) => `${k}=${v}`).join(", ") || "-",
+        ]),
+        "No instances reported.",
+      ));
+    } else if (state.explorerTab === "commands") {
+      detailPanel.appendChild(makeTable(
+        ["Command", "Inputs", "Outputs", "Mode"],
+        (obj.commands || []).map((c) => [
+          el("span", { class: "mono", text: c.name }),
+          c.inputs.join(", ") || "-",
+          c.outputs.join(", ") || "-",
+          c.async_cmd ? el("span", { class: "pill pill-info", text: "Async" }) : el("span", { class: "pill", text: "Sync" }),
+        ]),
+        "No commands.",
+      ));
+    } else {
+      detailPanel.appendChild(makeTable(
+        ["Event", "Arguments"],
+        (obj.events || []).map((ev) => [
+          el("span", { class: "mono", text: ev.name }),
+          ev.args.join(", ") || "-",
+        ]),
+        "No events.",
+      ));
+    }
+  };
 
   async function selectPath(path) {
     state.selectedPath = path;
+    state.expandedPaths.add(path);
+    drawCrumbs();
     drawTree();
     clear(detailPanel);
     detailPanel.appendChild(el("div", { class: "muted", text: "Loading..." }));
@@ -1596,36 +2136,102 @@ async function renderSettingsExplorer(pane) {
       if (path !== "Device." && !path.includes("{i}")) {
         try { values = await apiFetch(`/api/explorer/values?path=${encodeURIComponent(path)}`); } catch { values = null; }
       }
+      currentValMap = new Map();
+      if (values && values.values) for (const item of values.values) currentValMap.set(item.path, item);
+      currentObj = (schema.objects || []).find((o) => o.path === path) || (schema.objects || [])[0] || null;
+      drawTree();
+      renderDetail();
+    } catch (err) {
+      currentObj = null;
       clear(detailPanel);
-      const valMap = new Map();
-      if (values && values.values) for (const item of values.values) valMap.set(item.path, item);
-      const obj = (schema.objects || []).find((o) => o.path === path) || (schema.objects || [])[0];
-      if (!obj) { detailPanel.appendChild(el("div", { class: "muted", text: "No details returned." })); return; }
-      detailPanel.appendChild(el("div", { class: "row-inline" }, [el("span", { class: "mono", text: path }), el("span", { class: "pill pill-info", text: "Read-only" })]));
-      if (obj.params && obj.params.length) {
-        detailPanel.appendChild(makeTable(["Parameter", "Type", "Access", "Value"], obj.params.map((p) => { const v = valMap.get(`${path}${p.name}`); return [el("span", { class: "mono", text: p.name }), p.value_type, p.writable ? "R/W" : "RO", el("span", { class: "mono", text: v ? (v.redacted ? "[redacted]" : valOrDash(v.value)) : "-" })]; })));
-      }
-      if (obj.commands && obj.commands.length) detailPanel.appendChild(makeCard("Commands", null, makeTable(["Name", "Inputs", "Outputs"], obj.commands.map((c) => [el("span", { class: "mono", text: c.name }), c.inputs.join(", ") || "-", c.outputs.join(", ") || "-"]))));
-      if (obj.events && obj.events.length) detailPanel.appendChild(makeCard("Events", null, makeTable(["Name", "Arguments"], obj.events.map((ev) => [el("span", { class: "mono", text: ev.name }), ev.args.join(", ") || "-"]))));
-      if (obj.instances && obj.instances.length) detailPanel.appendChild(makeCard("Instances", null, makeTable(["Path", "Keys"], obj.instances.map((i) => [el("button", { class: "tree-label", type: "button", text: i.path, onClick: () => selectPath(i.path) }), (i.keys || []).map(([k, v]) => `${k}=${v}`).join(", ") || "-"]))));
-    } catch (err) { clear(detailPanel); detailPanel.appendChild(el("div", { class: "banner banner-error", text: err.message })); }
+      detailPanel.appendChild(el("div", { class: "banner banner-error", text: err.message }));
+    }
   }
 
-  function renderNode(path, depth) {
-    const expanded = state.expandedPaths.has(path);
-    const wrap = el("div", {});
-    wrap.appendChild(el("div", { class: "tree-row", style: `padding-left:${depth * 14}px` }, [
-      el("button", { class: "tree-toggle", type: "button", text: expanded ? "-" : "+", onClick: async () => { if (state.expandedPaths.has(path)) state.expandedPaths.delete(path); else { state.expandedPaths.add(path); try { await fetchSchema(path); } catch (err) { toast(err.message, "err"); } } drawTree(); } }),
-      el("button", { class: `tree-label${state.selectedPath === path ? " selected" : ""}`, type: "button", text: path === "Device." ? "Device." : path.split(".").filter(Boolean).slice(-1)[0] + ".", onClick: () => selectPath(path) }),
-    ]));
-    if (expanded && state.schemaCache.has(path)) {
-      for (const child of state.schemaCache.get(path).objects || []) if (child.path !== path) wrap.appendChild(renderNode(child.path, depth + 1));
+  function renderNode(path, depth, meta = null) {
+    const q = state.explorerSearch.trim().toLowerCase();
+    const expanded = state.expandedPaths.has(path) || Boolean(q);
+    const cached = state.schemaCache.get(path);
+    const children = cached ? (cached.objects || []).filter((o) => o.path !== path) : [];
+    const instances = meta && meta.instances ? meta.instances : [];
+    const canExpand = !cached || children.length > 0 || instances.length > 0 || path === "Device.";
+
+    const childNodes = [];
+    if (expanded) {
+      for (const inst of instances) {
+        const keyHint = (inst.keys || []).map(([k, v]) => (k === "Alias" || k === "Name" ? v : `${v}`)).filter(Boolean).join(", ");
+        const node = renderNode(inst.path, depth + 1, { isInstance: true, hint: keyHint });
+        if (node) childNodes.push(node);
+      }
+      for (const child of children) {
+        const node = renderNode(child.path, depth + 1, {
+          isTable: child.is_multi_instance,
+          instances: child.instances || [],
+        });
+        if (node) childNodes.push(node);
+      }
     }
+
+    const matchesSelf = !q || path.toLowerCase().includes(q) || (meta && meta.hint && meta.hint.toLowerCase().includes(q));
+    if (q && !matchesSelf && childNodes.length === 0) return null;
+
+    const selected = state.selectedPath === path;
+    const isTable = Boolean(meta && meta.isTable);
+    const isInstance = Boolean(meta && meta.isInstance);
+    const badgeCls = isInstance ? "inst" : isTable ? "tbl" : "obj";
+    const badgeText = isInstance ? "row" : isTable ? "tbl" : "obj";
+
+    const row = el("div", { class: `tree-row${selected ? " selected" : ""}`, style: `padding-left:${depth * 14 + 4}px` }, [
+      canExpand
+        ? el("button", {
+          class: "tree-toggle",
+          type: "button",
+          "aria-label": expanded ? "Collapse" : "Expand",
+          onClick: async () => {
+            if (state.expandedPaths.has(path)) state.expandedPaths.delete(path);
+            else {
+              state.expandedPaths.add(path);
+              try { await fetchSchema(path); } catch (err) { toast(err.message, "err"); }
+            }
+            drawTree();
+          },
+        }, [chevronIcon(expanded)])
+        : el("span", { class: "tree-spacer" }),
+      el("span", { class: `tree-badge ${badgeCls}`, text: badgeText }),
+      el("button", {
+        class: `tree-label${selected ? " selected" : ""}`,
+        type: "button",
+        title: path,
+        text: shortNodeName(path),
+        onClick: () => selectPath(path),
+      }),
+      meta && meta.hint ? el("span", { class: "tree-hint", title: meta.hint, text: meta.hint }) : null,
+    ]);
+
+    const wrap = el("div", {});
+    wrap.appendChild(row);
+    for (const c of childNodes) wrap.appendChild(c);
     return wrap;
   }
 
-  function drawTree() { clear(treePanel); treePanel.appendChild(renderNode("Device.", 0)); }
-  pane.appendChild(el("div", { class: "explorer-grid" }, [makeCard("TR-181 tree", null, treePanel), makeCard("Object details", el("span", { class: "pill pill-info", text: "Read-only" }), detailPanel)]));
+  function drawTree() {
+    clear(treePanel);
+    const rootNode = renderNode("Device.", 0, { isTable: false });
+    if (rootNode) treePanel.appendChild(rootNode);
+    else treePanel.appendChild(el("div", { class: "muted", style: "padding:8px", text: "No matching paths in loaded tree." }));
+  }
+
+  treeSearch.addEventListener("input", () => { state.explorerSearch = treeSearch.value; drawTree(); });
+
+  pane.appendChild(bar);
+  pane.appendChild(el("div", { class: "explorer-grid" }, [
+    el("section", { class: "card explorer-tree-card" }, [
+      el("h2", { text: "Data model tree" }),
+      treeSearch,
+      treePanel,
+    ]),
+    makeCard("Object inspector", detailHeadMeta, detailPanel),
+  ]));
   await selectPath(state.selectedPath);
 }
 

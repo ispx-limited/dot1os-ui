@@ -413,12 +413,96 @@ fn seeded_state() -> Arc<Mutex<MockState>> {
     vals.insert("Device.DeviceInfo.FriendlyName".into(), "Home".into());
     vals.insert("Device.DeviceInfo.UpTime".into(), "3600".into());
     vals.insert(
+        "Device.DeviceInfo.ProcessStatus.CPUUsage".into(),
+        "14".into(),
+    );
+    vals.insert(
+        "Device.DeviceInfo.TemperatureStatus.TemperatureSensor.1.Name".into(),
+        "wifi0-temp".into(),
+    );
+    vals.insert(
+        "Device.DeviceInfo.TemperatureStatus.TemperatureSensor.1.Value".into(),
+        "62".into(),
+    );
+    vals.insert(
+        "Device.DeviceInfo.TemperatureStatus.TemperatureSensor.1.Status".into(),
+        "Enabled".into(),
+    );
+    vals.insert(
         "Device.DeviceInfo.MemoryStatus.Total".into(),
         "262144".into(),
     );
     vals.insert(
         "Device.DeviceInfo.MemoryStatus.Free".into(),
         "196608".into(),
+    );
+    vals.insert("Device.Ethernet.Interface.1.Name".into(), "lan1".into());
+    vals.insert(
+        "Device.Ethernet.Interface.1.Alias".into(),
+        "cpe-LAN 1".into(),
+    );
+    vals.insert("Device.Ethernet.Interface.1.Status".into(), "Up".into());
+    vals.insert("Device.Ethernet.Interface.2.Name".into(), "wifi0".into());
+    vals.insert(
+        "Device.Ethernet.Interface.2.Alias".into(),
+        "cpe-18000000.wifi".into(),
+    );
+    vals.insert(
+        "Device.Ethernet.Interface.2.Status".into(),
+        "NotPresent".into(),
+    );
+    vals.insert(
+        "Device.DHCPv4.Server.Pool.1.Client.1.Chaddr".into(),
+        "3c:f7:5d:aa:bb:cc".into(),
+    );
+    vals.insert(
+        "Device.DHCPv4.Server.Pool.1.Client.1.IPv4Address.1.IPAddress".into(),
+        "192.168.1.120".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.X_ISPX-CO_Role".into(),
+        "Controller".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.1.ID".into(),
+        "02:00:00:00:00:01".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.2.ID".into(),
+        "3e:f7:5d:aa:bb:cc".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.2.Manufacturer".into(),
+        "Linksys".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.2.ManufacturerModel".into(),
+        "WHW03v2".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.2.X_ISPX-CO_MeshState".into(),
+        "Connected".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.2.BackhaulMediaType".into(),
+        "5GHz".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.2.BackhaulPHYRate".into(),
+        "866".into(),
+    );
+    vals.insert(
+        "Device.WiFi.DataElements.Network.Device.2.MultiAPDevice.Backhaul.Stats.SignalStrength"
+            .into(),
+        "110".into(),
+    );
+    vals.insert(
+        "Device.SoftwareModules.ExecEnv.1.AllocatedDiskSpace".into(),
+        "8192".into(),
+    );
+    vals.insert(
+        "Device.SoftwareModules.ExecEnv.1.AvailableDiskSpace".into(),
+        "4096".into(),
     );
     vals.insert(
         "Device.DeviceInfo.Password".into(),
@@ -665,6 +749,46 @@ fn end_to_end_http_auth_csrf_views_explorer_and_sanitization() {
     let (_, t_body) = split_http(&topo_resp);
     let t_json: serde_json::Value = serde_json::from_str(t_body).unwrap();
     assert_eq!(t_json["gateway"]["model"], "LabRouter");
+    // Non-Ethernet Wi-Fi placeholder must be excluded; cpe- prefix stripped from label.
+    let eth_ports = t_json["ethernet_ports"].as_array().unwrap();
+    assert_eq!(eth_ports.len(), 1);
+    assert_eq!(eth_ports[0]["label"], "LAN 1");
+    // Remote mesh extender correlates its IP across LAA-bit difference and converts RCPI to dBm.
+    let mesh_nodes = t_json["mesh_nodes"].as_array().unwrap();
+    assert_eq!(mesh_nodes.len(), 2);
+    assert_eq!(mesh_nodes[1]["ip_address"], "192.168.1.120");
+    assert_eq!(mesh_nodes[1]["model"], "WHW03v2");
+    assert_eq!(mesh_nodes[1]["backhaul_signal_dbm"], "-55");
+
+    // Overview exposes CPU, temperature, and ExecEnv disk space.
+    let ov_resp = http_req(
+        addr,
+        &format!("GET /api/overview HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+    );
+    let (_, ov_body) = split_http(&ov_resp);
+    let ov_json: serde_json::Value = serde_json::from_str(ov_body).unwrap();
+    assert_eq!(ov_json["device"]["data"]["cpu_usage_pct"], "14");
+    assert_eq!(ov_json["device"]["data"]["temp_c"], "62");
+    assert_eq!(
+        ov_json["apps"]["data"]["exec_envs"][0]["allocated_disk_kib"],
+        "8192"
+    );
+    assert_eq!(
+        ov_json["apps"]["data"]["exec_envs"][0]["available_disk_kib"],
+        "4096"
+    );
+
+    // Per-client metrics endpoint returns structured JSON.
+    let cm_resp = http_req(
+        addr,
+        &format!(
+            "GET /api/metrics/clients HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert!(cm_resp.starts_with("HTTP/1.1 200 "));
+    let (_, cm_body) = split_http(&cm_resp);
+    let cm_json: serde_json::Value = serde_json::from_str(cm_body).unwrap();
+    assert_eq!(cm_json["window_secs"], 900);
 
     // Async diagnostic ping matches command_key.
     let ping_body = r#"{"host":"1.1.1.1","count":4}"#;
