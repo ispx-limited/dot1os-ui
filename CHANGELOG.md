@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/ispx-limited/dot1os-ui/compare/dot1os-ui-v0.1.0...dot1os-ui-v0.1.1) (2027-01-01)
+
+
+### Fixed
+
+* **docker:** pass -msoft-float to zig linker on MIPS targets ([#4](https://github.com/ispx-limited/dot1os-ui/issues/4)) ([5b886ae](https://github.com/ispx-limited/dot1os-ui/commit/5b886ae7603ba6725ad4a0ec169ae92a52d74b22))
+
 ## 0.1.0 (2027-01-01)
 
 
