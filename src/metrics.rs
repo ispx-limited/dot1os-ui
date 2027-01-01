@@ -44,6 +44,8 @@ struct InterfaceHistory {
     id: String,
     name: String,
     alias: String,
+    kind: String,
+    upstream: bool,
     status: String,
     prev: Option<PrevCounters>,
     points: VecDeque<MetricPoint>,
@@ -54,6 +56,8 @@ pub struct RawInterfaceSample {
     pub id: String,
     pub name: String,
     pub alias: String,
+    pub kind: String,
+    pub upstream: bool,
     pub status: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -115,12 +119,16 @@ impl MetricsCollector {
                     id: s.id.clone(),
                     name: s.name.clone(),
                     alias: s.alias.clone(),
+                    kind: s.kind.clone(),
+                    upstream: s.upstream,
                     status: s.status.clone(),
                     prev: None,
                     points: VecDeque::with_capacity(MAX_SAMPLES),
                 });
             entry.name = s.name;
             entry.alias = s.alias;
+            entry.kind = s.kind;
+            entry.upstream = s.upstream;
             entry.status = s.status;
 
             if let Some(prev) = &entry.prev {
@@ -170,7 +178,8 @@ impl MetricsCollector {
     }
 
     pub fn sample_once(&self, usp: &UspBridge) {
-        let Ok(found) = usp.get_uncached(&[
+        let mut samples = Vec::new();
+        if let Ok(found) = usp.get_uncached(&[
             "Device.Ethernet.Interface.*.Name",
             "Device.Ethernet.Interface.*.Alias",
             "Device.Ethernet.Interface.*.Status",
@@ -178,36 +187,90 @@ impl MetricsCollector {
             "Device.Ethernet.Interface.*.Stats.BytesSent",
             "Device.Ethernet.Interface.*.Stats.ErrorsReceived",
             "Device.Ethernet.Interface.*.Stats.ErrorsSent",
-        ]) else {
-            return;
-        };
-        let rows = crate::api::group_rows(&found, "Device.Ethernet.Interface.");
-        if rows.is_empty() {
-            return;
-        }
-        let samples = rows
-            .into_iter()
-            .map(|(i, r)| RawInterfaceSample {
-                id: format!("eth-{i}"),
-                name: r
+        ]) {
+            for (i, r) in crate::api::group_rows(&found, "Device.Ethernet.Interface.") {
+                let name = r
                     .get("Name")
                     .map(|s| clean_text(s, 32))
-                    .unwrap_or_else(|| format!("eth{i}")),
-                alias: r
+                    .unwrap_or_else(|| format!("eth{i}"));
+                let alias = r
                     .get("Alias")
                     .map(|s| clean_text(s, 32))
-                    .unwrap_or_default(),
-                status: r
+                    .unwrap_or_default();
+                let is_wan = alias.to_ascii_lowercase().contains("wan")
+                    || name.to_ascii_lowercase().contains("wan");
+                samples.push(RawInterfaceSample {
+                    id: format!("eth-{i}"),
+                    name,
+                    alias,
+                    kind: "ethernet".into(),
+                    upstream: is_wan,
+                    status: r
+                        .get("Status")
+                        .map(|s| clean_text(s, 32))
+                        .unwrap_or_default(),
+                    rx_bytes: parse_u64(&r, "Stats.BytesReceived"),
+                    tx_bytes: parse_u64(&r, "Stats.BytesSent"),
+                    err_rx: parse_u64(&r, "Stats.ErrorsReceived"),
+                    err_tx: parse_u64(&r, "Stats.ErrorsSent"),
+                });
+            }
+        }
+
+        if let Ok(wifi_found) = usp.get_uncached(&[
+            "Device.WiFi.SSID.*.Name",
+            "Device.WiFi.SSID.*.Alias",
+            "Device.WiFi.SSID.*.SSID",
+            "Device.WiFi.SSID.*.Status",
+            "Device.WiFi.SSID.*.Upstream",
+            "Device.WiFi.SSID.*.Stats.BytesReceived",
+            "Device.WiFi.SSID.*.Stats.BytesSent",
+            "Device.WiFi.SSID.*.Stats.ErrorsReceived",
+            "Device.WiFi.SSID.*.Stats.ErrorsSent",
+        ]) {
+            for (i, r) in crate::api::group_rows(&wifi_found, "Device.WiFi.SSID.") {
+                let status = r
                     .get("Status")
                     .map(|s| clean_text(s, 32))
-                    .unwrap_or_default(),
-                rx_bytes: parse_u64(&r, "Stats.BytesReceived"),
-                tx_bytes: parse_u64(&r, "Stats.BytesSent"),
-                err_rx: parse_u64(&r, "Stats.ErrorsReceived"),
-                err_tx: parse_u64(&r, "Stats.ErrorsSent"),
-            })
-            .collect();
-        self.record_at(unix_now(), Some(Instant::now()), samples);
+                    .unwrap_or_default();
+                if !status.eq_ignore_ascii_case("Up") {
+                    continue;
+                }
+                let name = r
+                    .get("Name")
+                    .map(|s| clean_text(s, 32))
+                    .unwrap_or_else(|| format!("wifi{i}"));
+                let upstream = r
+                    .get("Upstream")
+                    .map(|v| v == "true" || v == "1")
+                    .unwrap_or(false);
+                let alias = if upstream {
+                    "Backhaul".into()
+                } else {
+                    r.get("SSID")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| r.get("Alias"))
+                        .map(|s| clean_text(s, 32))
+                        .unwrap_or_default()
+                };
+                samples.push(RawInterfaceSample {
+                    id: format!("wifi-{i}"),
+                    name,
+                    alias,
+                    kind: if upstream { "backhaul" } else { "wifi" }.into(),
+                    upstream,
+                    status,
+                    rx_bytes: parse_u64(&r, "Stats.BytesReceived"),
+                    tx_bytes: parse_u64(&r, "Stats.BytesSent"),
+                    err_rx: parse_u64(&r, "Stats.ErrorsReceived"),
+                    err_tx: parse_u64(&r, "Stats.ErrorsSent"),
+                });
+            }
+        }
+
+        if !samples.is_empty() {
+            self.record_at(unix_now(), Some(Instant::now()), samples);
+        }
     }
 
     pub fn start_background(collector: Arc<Self>, usp: Arc<UspBridge>) {
@@ -222,13 +285,26 @@ impl MetricsCollector {
             });
     }
 
-    /// Returns current `(rx_bps, tx_bps)` for the first WAN-like interface, if sampled.
+    /// Returns current `(rx_bps, tx_bps)` for the active uplink (WAN Ethernet first, then wireless backhaul).
     pub fn wan_rates(&self) -> Option<(String, u64, u64)> {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_up = |h: &&InterfaceHistory| h.status.eq_ignore_ascii_case("Up");
         let picked = st
             .interfaces
             .values()
-            .find(|i| i.alias.eq_ignore_ascii_case("wan") || i.name.contains("wan"))
+            .find(|i| {
+                is_up(i)
+                    && i.kind == "ethernet"
+                    && (i.alias.to_ascii_lowercase().contains("wan")
+                        || i.name.to_ascii_lowercase().contains("wan"))
+            })
+            .or_else(|| st.interfaces.values().find(|i| is_up(i) && i.upstream))
+            .or_else(|| {
+                st.interfaces
+                    .values()
+                    .find(|i| is_up(i) && i.kind == "ethernet")
+            })
+            .or_else(|| st.interfaces.values().find(is_up))
             .or_else(|| st.interfaces.values().next())?;
         let last = picked.points.back()?;
         Some((picked.name.clone(), last.rx_bps, last.tx_bps))
@@ -257,6 +333,8 @@ impl MetricsCollector {
                     "id": h.id,
                     "name": h.name,
                     "alias": h.alias,
+                    "kind": h.kind,
+                    "upstream": h.upstream,
                     "status": h.status,
                     "current_rx_bps": cur_rx,
                     "current_tx_bps": cur_tx,
@@ -289,12 +367,58 @@ mod tests {
             id: "eth-1".into(),
             name: "eth0".into(),
             alias: "wan".into(),
+            kind: "ethernet".into(),
+            upstream: true,
             status: "Up".into(),
             rx_bytes: rx,
             tx_bytes: tx,
             err_rx: er,
             err_tx: et,
         }]
+    }
+
+    #[test]
+    fn wan_rates_prefers_up_backhaul_when_ethernet_down() {
+        let c = MetricsCollector::new(Duration::from_secs(10));
+        let mk = |t: u64, bsta_rx: u64, bsta_tx: u64| {
+            vec![
+                RawInterfaceSample {
+                    id: "eth-2".into(),
+                    name: "wan".into(),
+                    alias: "cpe-WAN".into(),
+                    kind: "ethernet".into(),
+                    upstream: true,
+                    status: "Down".into(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    err_rx: 0,
+                    err_tx: 0,
+                },
+                RawInterfaceSample {
+                    id: "wifi-6".into(),
+                    name: "bsta1".into(),
+                    alias: "Backhaul".into(),
+                    kind: "backhaul".into(),
+                    upstream: true,
+                    status: "Up".into(),
+                    rx_bytes: bsta_rx,
+                    tx_bytes: bsta_tx,
+                    err_rx: 0,
+                    err_tx: 0,
+                },
+            ]
+            .into_iter()
+            .map(|s| (t, s))
+            .collect::<Vec<_>>()
+        };
+        let b1 = mk(100, 1000, 2000).into_iter().map(|(_, s)| s).collect();
+        c.record(100, b1);
+        let b2 = mk(110, 13500, 7000).into_iter().map(|(_, s)| s).collect();
+        c.record(110, b2);
+        let (name, rx, tx) = c.wan_rates().expect("backhaul rates");
+        assert_eq!(name, "bsta1");
+        assert_eq!(rx, 10000);
+        assert_eq!(tx, 4000);
     }
 
     #[test]

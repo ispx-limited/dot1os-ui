@@ -54,6 +54,8 @@ struct LedInfo {
     path: String,
     name: String,
     alias: String,
+    peripheral: String,
+    status: String,
     enable: bool,
     location: String,
     reason: String,
@@ -188,7 +190,10 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
             "Device.PPP.Interface.*.IPCP.LocalIPAddress",
             "Device.PPP.Interface.*.IPCP.DNSServers",
             "Device.IP.Interface.*.Name",
+            "Device.IP.Interface.*.Alias",
+            "Device.IP.Interface.*.LowerLayers",
             "Device.IP.Interface.*.Status",
+            "Device.IP.Interface.*.IPv4Address.*.Enable",
             "Device.IP.Interface.*.IPv4Address.*.IPAddress",
             "Device.IP.Interface.*.IPv6Address.*.IPAddress",
         ],
@@ -197,13 +202,35 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
             let ip_rows = group_rows(f, "Device.IP.Interface.");
             for (i, r) in &ip_rows {
                 let name = r.get("Name").cloned().unwrap_or_default();
-                if name.is_empty() || name == "lo" {
+                let lower = r.get("LowerLayers").map(String::as_str).unwrap_or("");
+                if name.is_empty()
+                    || name == "lo"
+                    || lower.starts_with("Device.SoftwareModules.ExecutionUnit.")
+                    || name.starts_with("app")
+                {
                     continue;
+                }
+                let mut enabled_map: std::collections::BTreeMap<String, bool> =
+                    std::collections::BTreeMap::new();
+                for (k, v) in r.iter() {
+                    if let Some(rest) = k.strip_prefix("IPv4Address.")
+                        && let Some((aidx, field)) = rest.split_once('.')
+                        && field == "Enable"
+                    {
+                        enabled_map.insert(aidx.to_string(), v == "true" || v == "1");
+                    }
                 }
                 let ipv4 = r
                     .iter()
                     .find(|(k, v)| {
-                        k.starts_with("IPv4Address.") && k.ends_with(".IPAddress") && !v.is_empty()
+                        if let Some(rest) = k.strip_prefix("IPv4Address.")
+                            && let Some((aidx, field)) = rest.split_once('.')
+                            && field == "IPAddress"
+                            && !v.is_empty()
+                        {
+                            return enabled_map.get(aidx).copied().unwrap_or(true);
+                        }
+                        false
                     })
                     .map(|(_, v)| v.clone())
                     .unwrap_or_default();
@@ -273,6 +300,8 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
         &[
             "Device.LEDs.LED.*.Name",
             "Device.LEDs.LED.*.Alias",
+            "Device.LEDs.LED.*.ControllingPeripheral",
+            "Device.LEDs.LED.*.Status",
             "Device.LEDs.LED.*.Enable",
             "Device.LEDs.LED.*.Location",
             "Device.LEDs.LED.*.Reason",
@@ -286,6 +315,8 @@ pub fn get_overview(usp: &UspBridge) -> ApiResponse {
                     path: format!("Device.LEDs.LED.{i}."),
                     name: r.get("Name").cloned().unwrap_or_default(),
                     alias: r.get("Alias").cloned().unwrap_or_default(),
+                    peripheral: r.get("ControllingPeripheral").cloned().unwrap_or_default(),
+                    status: r.get("Status").cloned().unwrap_or_default(),
                     enable: is_truthy(r.get("Enable")),
                     location: r.get("Location").cloned().unwrap_or_default(),
                     reason: r.get("Reason").cloned().unwrap_or_default(),

@@ -35,9 +35,18 @@ struct TopoBand {
 struct TopoMeshNode {
     id: String,
     is_gateway: bool,
+    role: String,
+    mesh_state: String,
+    backhaul_media: String,
+    backhaul_phy_mbps: String,
     radio_count: usize,
     sta_total: u64,
     ssids: Vec<String>,
+}
+
+fn is_app_interface(row: &BTreeMap<String, String>, name: &str) -> bool {
+    let lower = row.get("LowerLayers").map(String::as_str).unwrap_or("");
+    lower.starts_with("Device.SoftwareModules.ExecutionUnit.") || name.starts_with("app")
 }
 
 pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse {
@@ -49,13 +58,63 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
             "Device.DeviceInfo.SerialNumber",
             "Device.DeviceInfo.UpTime",
             "Device.IP.Interface.*.Name",
+            "Device.IP.Interface.*.Alias",
+            "Device.IP.Interface.*.LowerLayers",
             "Device.IP.Interface.*.Status",
+            "Device.IP.Interface.*.IPv4Address.*.Enable",
             "Device.IP.Interface.*.IPv4Address.*.IPAddress",
             "Device.IP.Interface.*.IPv6Address.*.IPAddress",
+            "Device.DHCPv4.Client.*.DHCPStatus",
+            "Device.DHCPv4.Client.*.IPAddress",
+            "Device.DHCPv4.Client.*.Interface",
             "Device.PPP.Interface.*.ConnectionStatus",
             "Device.PPP.Interface.*.IPCP.LocalIPAddress",
         ])
         .unwrap_or_default();
+
+    let mesh_found = usp
+        .get(&[
+            "Device.WiFi.DataElements.Network.X_ISPX-CO_Role",
+            "Device.WiFi.DataElements.Network.Device.*.ID",
+            "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_MeshState",
+            "Device.WiFi.DataElements.Network.Device.*.BackhaulMediaType",
+            "Device.WiFi.DataElements.Network.Device.*.BackhaulPHYRate",
+            "Device.WiFi.DataElements.Network.Device.*.Radio.*.ID",
+            "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.SSID",
+            "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.STANumberOfEntries",
+        ])
+        .unwrap_or_default();
+
+    let mesh_role = scalar(
+        &mesh_found,
+        "Device.WiFi.DataElements.Network.X_ISPX-CO_Role",
+    )
+    .unwrap_or_default();
+    let is_extender = mesh_role.eq_ignore_ascii_case("Agent");
+    let gateway_role = if is_extender {
+        "Extender"
+    } else if mesh_role.eq_ignore_ascii_case("Controller") {
+        "Controller"
+    } else {
+        "Gateway"
+    };
+
+    // Map interface path (without trailing dot) to its bound DHCPv4 client lease.
+    let mut dhcp_by_iface: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (_, dr) in group_rows(&device_found, "Device.DHCPv4.Client.") {
+        let iface = dr
+            .get("Interface")
+            .map(|s| s.trim_end_matches('.').to_string())
+            .unwrap_or_default();
+        if iface.is_empty() {
+            continue;
+        }
+        let status = dr.get("DHCPStatus").cloned().unwrap_or_default();
+        let ip = dr.get("IPAddress").cloned().unwrap_or_default();
+        if !ip.is_empty() || !dhcp_by_iface.contains_key(&iface) {
+            dhcp_by_iface.insert(iface, (status, ip));
+        }
+    }
 
     let ip_rows = group_rows(&device_found, "Device.IP.Interface.");
     let mut wan_name = String::new();
@@ -63,19 +122,51 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
     let mut wan_ipv4 = String::new();
     let mut wan_ipv6 = String::new();
     let mut lan_ipv4 = String::new();
+    let mut br_dhcp_status = String::new();
+    let mut br_dhcp_ip = String::new();
 
-    for (_, r) in &ip_rows {
+    for (i, r) in &ip_rows {
         let name = r.get("Name").cloned().unwrap_or_default();
-        if name.is_empty() || name == "lo" {
+        if name.is_empty() || name == "lo" || is_app_interface(r, &name) {
             continue;
         }
-        let v4 = r
-            .iter()
-            .find(|(k, v)| {
-                k.starts_with("IPv4Address.") && k.ends_with(".IPAddress") && !v.is_empty()
-            })
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
+        let iface_ref = format!("Device.IP.Interface.{i}");
+        // Collect enabled IPv4 address first; ignore disabled static placeholders.
+        let mut enabled_v4 = String::new();
+        let mut any_v4 = String::new();
+        let mut addr_enabled: BTreeMap<String, bool> = BTreeMap::new();
+        for (k, v) in r.iter() {
+            if let Some(rest) = k.strip_prefix("IPv4Address.")
+                && let Some((aidx, field)) = rest.split_once('.')
+                && field == "Enable"
+            {
+                addr_enabled.insert(aidx.to_string(), v == "true" || v == "1");
+            }
+        }
+        for (k, v) in r.iter() {
+            if let Some(rest) = k.strip_prefix("IPv4Address.")
+                && let Some((aidx, field)) = rest.split_once('.')
+                && field == "IPAddress"
+                && !v.is_empty()
+            {
+                if any_v4.is_empty() {
+                    any_v4 = v.clone();
+                }
+                if addr_enabled.get(aidx).copied().unwrap_or(true) && enabled_v4.is_empty() {
+                    enabled_v4 = v.clone();
+                }
+            }
+        }
+        let dhcp_entry = dhcp_by_iface.get(&iface_ref);
+        let v4 = if !enabled_v4.is_empty() {
+            enabled_v4
+        } else if let Some((_, dip)) = dhcp_entry
+            && !dip.is_empty()
+        {
+            dip.clone()
+        } else {
+            any_v4
+        };
         let v6 = r
             .iter()
             .find(|(k, v)| {
@@ -87,8 +178,14 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
         if name.contains("lan") || name.starts_with("br") {
-            if lan_ipv4.is_empty() {
-                lan_ipv4 = v4;
+            if lan_ipv4.is_empty() && !v4.is_empty() {
+                lan_ipv4 = v4.clone();
+            }
+            if let Some((dst, dip)) = dhcp_entry {
+                br_dhcp_status = dst.clone();
+                if !dip.is_empty() {
+                    br_dhcp_ip = dip.clone();
+                }
             }
         } else if wan_name.is_empty() || name.contains("wan") || name.contains("ppp") {
             wan_name = name;
@@ -108,6 +205,46 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
         {
             wan_ipv4 = ip.clone();
         }
+    }
+
+    let mesh_dev_rows = group_rows(&mesh_found, "Device.WiFi.DataElements.Network.Device.");
+    let mut wan_label = "WAN";
+    let mut wan_mode = "gateway";
+    let mut wan_phy_mbps = String::new();
+    if is_extender {
+        wan_label = "Backhaul";
+        wan_mode = "extender";
+        let local_dev = mesh_dev_rows.first().map(|(_, d)| d);
+        let mesh_state = local_dev
+            .and_then(|d| d.get("X_ISPX-CO_MeshState"))
+            .cloned()
+            .unwrap_or_default();
+        let media = local_dev
+            .and_then(|d| d.get("BackhaulMediaType"))
+            .cloned()
+            .unwrap_or_default();
+        wan_phy_mbps = local_dev
+            .and_then(|d| d.get("BackhaulPHYRate"))
+            .cloned()
+            .unwrap_or_default();
+        wan_name = if media.is_empty() {
+            "Backhaul".into()
+        } else {
+            media
+        };
+        wan_status = if !mesh_state.is_empty() {
+            mesh_state
+        } else if !br_dhcp_status.is_empty() {
+            br_dhcp_status
+        } else {
+            "Connected".into()
+        };
+        wan_ipv4 = if !br_dhcp_ip.is_empty() {
+            br_dhcp_ip
+        } else {
+            lan_ipv4.clone()
+        };
+        wan_ipv6.clear();
     }
 
     let (wan_rx_bps, wan_tx_bps) = metrics
@@ -334,55 +471,61 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
         }
     }
 
-    let mesh_found = usp
-        .get(&[
-            "Device.WiFi.DataElements.Network.Device.*.ID",
-            "Device.WiFi.DataElements.Network.Device.*.Radio.*.ID",
-            "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.SSID",
-            "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.STANumberOfEntries",
-        ])
-        .unwrap_or_default();
-    let mesh_nodes: Vec<TopoMeshNode> =
-        group_rows(&mesh_found, "Device.WiFi.DataElements.Network.Device.")
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (_, dev))| {
-                let id = dev.get("ID").cloned().unwrap_or_default();
-                let mut radios = BTreeSet::new();
-                let mut ssids = BTreeSet::new();
-                let mut sta_total = 0u64;
-                for (k, v) in &dev {
-                    if let Some(rest) = k.strip_prefix("Radio.")
-                        && let Some((ridx, sub)) = rest.split_once('.')
-                    {
-                        radios.insert(ridx.to_string());
-                        if sub.ends_with(".SSID") && !v.is_empty() {
-                            ssids.insert(v.clone());
-                        } else if sub.ends_with(".STANumberOfEntries") {
-                            sta_total = sta_total.saturating_add(v.parse::<u64>().unwrap_or(0));
-                        }
+    let mesh_nodes: Vec<TopoMeshNode> = mesh_dev_rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (_, dev))| {
+            let id = dev.get("ID").cloned().unwrap_or_default();
+            let mut radios = BTreeSet::new();
+            let mut ssids = BTreeSet::new();
+            let mut sta_total = 0u64;
+            for (k, v) in &dev {
+                if let Some(rest) = k.strip_prefix("Radio.")
+                    && let Some((ridx, sub)) = rest.split_once('.')
+                {
+                    if sub == "ID" && v.starts_with("cpe-cpe-") {
+                        continue;
+                    }
+                    radios.insert(ridx.to_string());
+                    if sub.ends_with(".SSID") && !v.is_empty() {
+                        ssids.insert(v.clone());
+                    } else if sub.ends_with(".STANumberOfEntries") {
+                        sta_total = sta_total.saturating_add(v.parse::<u64>().unwrap_or(0));
                     }
                 }
-                TopoMeshNode {
-                    id,
-                    is_gateway: idx == 0,
-                    radio_count: radios.len(),
-                    sta_total,
-                    ssids: ssids.into_iter().collect(),
-                }
-            })
-            .collect();
+            }
+            TopoMeshNode {
+                id,
+                is_gateway: idx == 0,
+                role: if idx == 0 {
+                    gateway_role.into()
+                } else {
+                    "Mesh Extender".into()
+                },
+                mesh_state: dev.get("X_ISPX-CO_MeshState").cloned().unwrap_or_default(),
+                backhaul_media: dev.get("BackhaulMediaType").cloned().unwrap_or_default(),
+                backhaul_phy_mbps: dev.get("BackhaulPHYRate").cloned().unwrap_or_default(),
+                radio_count: radios.len(),
+                sta_total,
+                ssids: ssids.into_iter().collect(),
+            }
+        })
+        .collect();
 
     ApiResponse::ok(json!({
         "wan": {
+            "label": wan_label,
+            "mode": wan_mode,
             "name": wan_name,
             "status": wan_status,
             "ipv4": wan_ipv4,
             "ipv6": wan_ipv6,
+            "phy_rate_mbps": wan_phy_mbps,
             "rx_bps": wan_rx_bps,
             "tx_bps": wan_tx_bps,
         },
         "gateway": {
+            "role": gateway_role,
             "model": scalar(&device_found, "Device.DeviceInfo.ModelName").unwrap_or_default(),
             "friendly_name": scalar(&device_found, "Device.DeviceInfo.FriendlyName").unwrap_or_default(),
             "software_version": scalar(&device_found, "Device.DeviceInfo.SoftwareVersion").unwrap_or_default(),
