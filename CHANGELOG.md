@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/ispx-limited/dot1os-ui/compare/dot1os-ui-v0.2.0...dot1os-ui-v0.3.0) (2027-01-02)
+
+
+### Added
+
+* **ui:** add resource gauges, client traffic graphs, and redesigned topology and explorer ([#13](https://github.com/ispx-limited/dot1os-ui/issues/13)) ([a91e5a3](https://github.com/ispx-limited/dot1os-ui/commit/a91e5a3e3e7ffc20b7fcd3136972c01c856b8416))
+
 ## [0.2.0](https://github.com/ispx-limited/dot1os-ui/compare/dot1os-ui-v0.1.1...dot1os-ui-v0.2.0) (2027-01-01)
 
 
