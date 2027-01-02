@@ -1964,9 +1964,13 @@ function chevronIcon(open) {
 }
 
 function shortNodeName(path) {
-  if (path === "Device.") return "Device.";
+  if (path === "Device.") return "Device";
   const segs = path.split(".").filter(Boolean);
-  return segs.length ? segs[segs.length - 1] : path;
+  if (!segs.length) return path;
+  const last = segs[segs.length - 1];
+  if (last === "{i}" && segs.length >= 2) return segs[segs.length - 2];
+  if (/^\d+$/.test(last)) return `#${last}`;
+  return last;
 }
 
 function copyText(text, label = "Copied.") {
@@ -1991,6 +1995,14 @@ async function renderSettingsExplorer(pane) {
 
   let currentObj = null;
   let currentValMap = new Map();
+  let selectSeq = 0;
+
+  const resolveBreadcrumbPath = (rawPath) => {
+    if (state.schemaCache.has(rawPath)) return rawPath;
+    const withIdx = `${rawPath}{i}.`;
+    if (state.schemaCache.has(withIdx)) return withIdx;
+    return rawPath;
+  };
 
   const drawCrumbs = () => {
     clear(crumbs);
@@ -1998,12 +2010,14 @@ async function renderSettingsExplorer(pane) {
     let acc = "";
     parts.forEach((seg, idx) => {
       acc += `${seg}.`;
-      const target = acc;
-      if (idx > 0) crumbs.appendChild(el("span", { class: "crumb-sep", text: "/" }));
+      if (seg === "{i}") return;
+      const target = resolveBreadcrumbPath(acc);
+      const label = /^\d+$/.test(seg) ? `#${seg}` : seg;
+      if (crumbs.childNodes.length > 0) crumbs.appendChild(el("span", { class: "crumb-sep", text: "/" }));
       crumbs.appendChild(el("button", {
         class: `crumb-btn${target === state.selectedPath ? " active" : ""}`,
         type: "button",
-        text: seg,
+        text: label,
         onClick: () => selectPath(target),
       }));
     });
@@ -2034,6 +2048,7 @@ async function renderSettingsExplorer(pane) {
     if (!tabs.some(([id]) => id === state.explorerTab)) state.explorerTab = "params";
     if (state.explorerTab === "params" && !pCount && iCount) state.explorerTab = "instances";
 
+    detailPanel.appendChild(el("div", { class: "explorer-path-banner", text: state.selectedPath }));
     detailPanel.appendChild(el("div", { class: "tab-bar" }, tabs.map(([id, label]) => el("button", {
       class: `tab-btn${state.explorerTab === id ? " active" : ""}`,
       type: "button",
@@ -2124,6 +2139,7 @@ async function renderSettingsExplorer(pane) {
   };
 
   async function selectPath(path) {
+    const seq = ++selectSeq;
     state.selectedPath = path;
     state.expandedPaths.add(path);
     drawCrumbs();
@@ -2132,43 +2148,62 @@ async function renderSettingsExplorer(pane) {
     detailPanel.appendChild(el("div", { class: "muted", text: "Loading..." }));
     try {
       const schema = await fetchSchema(path);
+      if (seq !== selectSeq) return;
       let values = null;
       if (path !== "Device." && !path.includes("{i}")) {
         try { values = await apiFetch(`/api/explorer/values?path=${encodeURIComponent(path)}`); } catch { values = null; }
       }
+      if (seq !== selectSeq) return;
       currentValMap = new Map();
       if (values && values.values) for (const item of values.values) currentValMap.set(item.path, item);
       currentObj = (schema.objects || []).find((o) => o.path === path) || (schema.objects || [])[0] || null;
       drawTree();
       renderDetail();
     } catch (err) {
+      if (seq !== selectSeq) return;
       currentObj = null;
       clear(detailPanel);
       detailPanel.appendChild(el("div", { class: "banner banner-error", text: err.message }));
     }
   }
 
-  function renderNode(path, depth, meta = null) {
+  function renderNode(path, meta = null, ancestors = new Set()) {
+    if (ancestors.has(path)) return null;
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(path);
+
     const q = state.explorerSearch.trim().toLowerCase();
     const expanded = state.expandedPaths.has(path) || Boolean(q);
     const cached = state.schemaCache.get(path);
-    const children = cached ? (cached.objects || []).filter((o) => o.path !== path) : [];
-    const instances = meta && meta.instances ? meta.instances : [];
-    const canExpand = !cached || children.length > 0 || instances.length > 0 || path === "Device.";
+    const isTable = Boolean(meta && meta.isTable);
+    const isInstance = Boolean(meta && meta.isInstance);
+
+    const instances = isTable
+      ? ((meta && meta.instances) || ((cached && cached.objects) ? ((cached.objects.find((o) => o.path === path) || {}).instances || []) : []))
+      : [];
+    const childObjects = (!isTable && cached)
+      ? (cached.objects || []).filter((o) => o.path !== path && o.path.startsWith(path))
+      : [];
+    const canExpand = isTable
+      ? (instances.length > 0 || !cached)
+      : (!cached || childObjects.length > 0 || path === "Device.");
 
     const childNodes = [];
     if (expanded) {
-      for (const inst of instances) {
-        const keyHint = (inst.keys || []).map(([k, v]) => (k === "Alias" || k === "Name" ? v : `${v}`)).filter(Boolean).join(", ");
-        const node = renderNode(inst.path, depth + 1, { isInstance: true, hint: keyHint });
-        if (node) childNodes.push(node);
-      }
-      for (const child of children) {
-        const node = renderNode(child.path, depth + 1, {
-          isTable: child.is_multi_instance,
-          instances: child.instances || [],
-        });
-        if (node) childNodes.push(node);
+      if (isTable) {
+        for (const inst of instances) {
+          const keyHint = (inst.keys || []).map(([k, v]) => (k === "Alias" || k === "Name" ? v : `${v}`)).filter(Boolean).join(", ");
+          const node = renderNode(inst.path, { isInstance: true, hint: keyHint }, nextAncestors);
+          if (node) childNodes.push(node);
+        }
+      } else {
+        for (const child of childObjects) {
+          const node = renderNode(child.path, {
+            isTable: child.is_multi_instance,
+            instances: child.instances || [],
+          }, nextAncestors);
+          if (node) childNodes.push(node);
+        }
       }
     }
 
@@ -2176,21 +2211,23 @@ async function renderSettingsExplorer(pane) {
     if (q && !matchesSelf && childNodes.length === 0) return null;
 
     const selected = state.selectedPath === path;
-    const isTable = Boolean(meta && meta.isTable);
-    const isInstance = Boolean(meta && meta.isInstance);
     const badgeCls = isInstance ? "inst" : isTable ? "tbl" : "obj";
     const badgeText = isInstance ? "row" : isTable ? "tbl" : "obj";
 
-    const row = el("div", { class: `tree-row${selected ? " selected" : ""}`, style: `padding-left:${depth * 14 + 4}px` }, [
+    const row = el("div", { class: `tree-row${selected ? " selected" : ""}` }, [
       canExpand
         ? el("button", {
           class: "tree-toggle",
           type: "button",
           "aria-label": expanded ? "Collapse" : "Expand",
           onClick: async () => {
-            if (state.expandedPaths.has(path)) state.expandedPaths.delete(path);
-            else {
-              state.expandedPaths.add(path);
+            if (state.expandedPaths.has(path)) {
+              state.expandedPaths.delete(path);
+              drawTree();
+              return;
+            }
+            state.expandedPaths.add(path);
+            if (!isTable && !state.schemaCache.has(path)) {
               try { await fetchSchema(path); } catch (err) { toast(err.message, "err"); }
             }
             drawTree();
@@ -2208,17 +2245,29 @@ async function renderSettingsExplorer(pane) {
       meta && meta.hint ? el("span", { class: "tree-hint", title: meta.hint, text: meta.hint }) : null,
     ]);
 
-    const wrap = el("div", {});
+    const wrap = el("div", { class: "tree-branch" });
     wrap.appendChild(row);
-    for (const c of childNodes) wrap.appendChild(c);
+    if (expanded) {
+      if (childNodes.length > 0) {
+        const box = el("div", { class: "tree-children" });
+        for (const c of childNodes) box.appendChild(c);
+        wrap.appendChild(box);
+      } else if (isTable && !q) {
+        wrap.appendChild(el("div", { class: "tree-children" }, [
+          el("div", { class: "tree-empty", text: "No instances" }),
+        ]));
+      }
+    }
     return wrap;
   }
 
   function drawTree() {
+    const prevTop = treePanel.scrollTop;
     clear(treePanel);
-    const rootNode = renderNode("Device.", 0, { isTable: false });
+    const rootNode = renderNode("Device.", { isTable: false }, new Set());
     if (rootNode) treePanel.appendChild(rootNode);
-    else treePanel.appendChild(el("div", { class: "muted", style: "padding:8px", text: "No matching paths in loaded tree." }));
+    else treePanel.appendChild(el("div", { class: "muted", text: "No matching paths in loaded tree." }));
+    treePanel.scrollTop = prevTop;
   }
 
   treeSearch.addEventListener("input", () => { state.explorerSearch = treeSearch.value; drawTree(); });
