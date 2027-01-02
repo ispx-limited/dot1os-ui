@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+dot1os-usp = { git = "https://github.com/ispx-limited/dot1os", rev = "ea63bc4ac44a9718085fbf9657ef8d98cd62edc8", package = "dot1os-usp" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
 ml-kem = { version = "0.3", default-features = false }
