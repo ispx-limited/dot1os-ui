@@ -1,6 +1,6 @@
 [package]
 name = "dot1os-ui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Official local gateway web UI for dot1os over TR-369 USP"
