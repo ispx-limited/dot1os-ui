@@ -2,8 +2,8 @@
 //! IPv4 port forwarding, and IPv6 firewall pinholes.
 
 use super::{
-    ApiResponse, fetch_section, get_str, group_rows, is_truthy, map_usp_error, parse_json_body,
-    scalar,
+    ApiResponse, clean_port_label, fetch_section, get_str, group_rows, is_physical_ethernet,
+    is_truthy, map_usp_error, parse_json_body, scalar,
 };
 use crate::sanitize::{clean_text, is_row_path};
 use crate::usp::UspBridge;
@@ -17,6 +17,7 @@ struct NetInterface {
     path: String,
     name: String,
     alias: String,
+    label: String,
     status: String,
     mac: String,
     bytes_rx: String,
@@ -119,16 +120,26 @@ pub fn get_network(usp: &UspBridge) -> ApiResponse {
         |f| {
             group_rows(f, "Device.Ethernet.Interface.")
                 .into_iter()
-                .map(|(i, r)| NetInterface {
-                    path: format!("Device.Ethernet.Interface.{i}."),
-                    name: r.get("Name").cloned().unwrap_or_default(),
-                    alias: r.get("Alias").cloned().unwrap_or_default(),
-                    status: r.get("Status").cloned().unwrap_or_default(),
-                    mac: r.get("MACAddress").cloned().unwrap_or_default(),
-                    bytes_rx: r.get("Stats.BytesReceived").cloned().unwrap_or_default(),
-                    bytes_tx: r.get("Stats.BytesSent").cloned().unwrap_or_default(),
-                    errors_rx: r.get("Stats.ErrorsReceived").cloned().unwrap_or_default(),
-                    errors_tx: r.get("Stats.ErrorsSent").cloned().unwrap_or_default(),
+                .filter_map(|(i, r)| {
+                    let name = r.get("Name").cloned().unwrap_or_default();
+                    let alias = r.get("Alias").cloned().unwrap_or_default();
+                    let status = r.get("Status").cloned().unwrap_or_default();
+                    if !is_physical_ethernet(&name, &alias, &status) {
+                        return None;
+                    }
+                    let label = clean_port_label(&alias, &name);
+                    Some(NetInterface {
+                        path: format!("Device.Ethernet.Interface.{i}."),
+                        name,
+                        alias,
+                        label,
+                        status,
+                        mac: r.get("MACAddress").cloned().unwrap_or_default(),
+                        bytes_rx: r.get("Stats.BytesReceived").cloned().unwrap_or_default(),
+                        bytes_tx: r.get("Stats.BytesSent").cloned().unwrap_or_default(),
+                        errors_rx: r.get("Stats.ErrorsReceived").cloned().unwrap_or_default(),
+                        errors_tx: r.get("Stats.ErrorsSent").cloned().unwrap_or_default(),
+                    })
                 })
                 .collect::<Vec<_>>()
         },

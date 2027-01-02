@@ -1,7 +1,10 @@
 //! Topology view aggregator: WAN, gateway, Ethernet ports, Wi-Fi bands, EasyMesh
 //! extenders, and unified clients enriched with Wi-Fi signal and PHY rates.
 
-use super::{ApiResponse, group_rows, is_truthy, scalar};
+use super::{
+    ApiResponse, clean_port_label, group_rows, is_physical_ethernet, is_truthy, normalize_mac_laa,
+    rcpi_to_dbm, scalar,
+};
 use crate::metrics::MetricsCollector;
 use crate::usp::UspBridge;
 use serde::Serialize;
@@ -20,6 +23,11 @@ struct TopoClient {
     signal_dbm: String,
     downlink_rate: String,
     uplink_rate: String,
+    rx_bps: u64,
+    tx_bps: u64,
+    total_rx_bytes: u64,
+    total_tx_bytes: u64,
+    has_traffic: bool,
 }
 
 #[derive(Serialize)]
@@ -36,9 +44,22 @@ struct TopoMeshNode {
     id: String,
     is_gateway: bool,
     role: String,
+    hostname: String,
+    ip_address: String,
+    manufacturer: String,
+    model: String,
+    serial: String,
+    software_version: String,
+    uptime_secs: String,
+    join_state: String,
     mesh_state: String,
+    backhaul_mac: String,
     backhaul_media: String,
     backhaul_phy_mbps: String,
+    backhaul_signal_rcpi: String,
+    backhaul_signal_dbm: String,
+    backhaul_bytes_sent: String,
+    backhaul_bytes_recv: String,
     radio_count: usize,
     sta_total: u64,
     ssids: Vec<String>,
@@ -76,9 +97,19 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
         .get(&[
             "Device.WiFi.DataElements.Network.X_ISPX-CO_Role",
             "Device.WiFi.DataElements.Network.Device.*.ID",
+            "Device.WiFi.DataElements.Network.Device.*.Manufacturer",
+            "Device.WiFi.DataElements.Network.Device.*.ManufacturerModel",
+            "Device.WiFi.DataElements.Network.Device.*.SerialNumber",
+            "Device.WiFi.DataElements.Network.Device.*.SoftwareVersion",
+            "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_UpTime",
+            "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_JoinState",
             "Device.WiFi.DataElements.Network.Device.*.X_ISPX-CO_MeshState",
+            "Device.WiFi.DataElements.Network.Device.*.BackhaulMACAddress",
             "Device.WiFi.DataElements.Network.Device.*.BackhaulMediaType",
             "Device.WiFi.DataElements.Network.Device.*.BackhaulPHYRate",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.SignalStrength",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.BytesSent",
+            "Device.WiFi.DataElements.Network.Device.*.MultiAPDevice.Backhaul.Stats.BytesReceived",
             "Device.WiFi.DataElements.Network.Device.*.Radio.*.ID",
             "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.SSID",
             "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.STANumberOfEntries",
@@ -264,16 +295,23 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
         .unwrap_or_default();
     let eth_ports: Vec<_> = group_rows(&eth_found, "Device.Ethernet.Interface.")
         .into_iter()
-        .map(|(i, r)| {
-            json!({
+        .filter_map(|(i, r)| {
+            let name = r.get("Name").cloned().unwrap_or_default();
+            let alias = r.get("Alias").cloned().unwrap_or_default();
+            let status = r.get("Status").cloned().unwrap_or_default();
+            if !is_physical_ethernet(&name, &alias, &status) {
+                return None;
+            }
+            Some(json!({
                 "path": format!("Device.Ethernet.Interface.{i}."),
-                "name": r.get("Name").cloned().unwrap_or_default(),
-                "alias": r.get("Alias").cloned().unwrap_or_default(),
-                "status": r.get("Status").cloned().unwrap_or_default(),
+                "name": name,
+                "alias": alias,
+                "label": clean_port_label(&alias, &name),
+                "status": status,
                 "mac": r.get("MACAddress").cloned().unwrap_or_default(),
                 "bytes_rx": r.get("Stats.BytesReceived").cloned().unwrap_or_default(),
                 "bytes_tx": r.get("Stats.BytesSent").cloned().unwrap_or_default(),
-            })
+            }))
         })
         .collect();
 
@@ -389,6 +427,7 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
 
     let mut clients: Vec<TopoClient> = Vec::new();
     let mut seen_macs: BTreeSet<String> = BTreeSet::new();
+    let mut host_by_norm_mac: BTreeMap<String, (String, String)> = BTreeMap::new();
     let hosts_found = usp
         .get(&[
             "Device.Hosts.Host.*.HostName",
@@ -400,16 +439,20 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
         .unwrap_or_default();
     for (_, hr) in group_rows(&hosts_found, "Device.Hosts.Host.") {
         let mac = hr.get("PhysAddress").cloned().unwrap_or_default();
+        let name = hr.get("HostName").cloned().unwrap_or_default();
+        let ip = hr.get("IPAddress").cloned().unwrap_or_default();
         let key = mac.to_ascii_lowercase();
         if !key.is_empty() {
             seen_macs.insert(key.clone());
+            host_by_norm_mac.insert(normalize_mac_laa(&key), (ip.clone(), name.clone()));
         }
         let sta = sta_by_mac.get(&key);
         let iface = hr.get("InterfaceType").cloned().unwrap_or_default();
         let is_wifi = iface.to_ascii_lowercase().contains("wi") || sta.is_some();
+        let traffic = metrics.client_rates(&key);
         clients.push(TopoClient {
-            name: hr.get("HostName").cloned().unwrap_or_default(),
-            ip: hr.get("IPAddress").cloned().unwrap_or_default(),
+            name,
+            ip,
             mac,
             connection: if is_wifi {
                 "Wi-Fi".into()
@@ -422,16 +465,19 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
             signal_dbm: sta.map(|s| s.2.clone()).unwrap_or_default(),
             downlink_rate: sta.map(|s| s.3.clone()).unwrap_or_default(),
             uplink_rate: sta.map(|s| s.4.clone()).unwrap_or_default(),
+            rx_bps: traffic.map(|t| t.0).unwrap_or(0),
+            tx_bps: traffic.map(|t| t.1).unwrap_or(0),
+            total_rx_bytes: traffic.map(|t| t.2).unwrap_or(0),
+            total_tx_bytes: traffic.map(|t| t.3).unwrap_or(0),
+            has_traffic: traffic.is_some(),
         });
     }
 
-    // Add DHCPv4 leases or Wi-Fi stations absent from Device.Hosts.
-    if clients.is_empty()
-        && let Ok(dhcp_found) = usp.get(&[
-            "Device.DHCPv4.Server.Pool.*.Client.*.Chaddr",
-            "Device.DHCPv4.Server.Pool.*.Client.*.IPv4Address.*.IPAddress",
-        ])
-    {
+    // Add DHCPv4 leases when Device.Hosts is empty, and always record them for mesh IP correlation.
+    if let Ok(dhcp_found) = usp.get(&[
+        "Device.DHCPv4.Server.Pool.*.Client.*.Chaddr",
+        "Device.DHCPv4.Server.Pool.*.Client.*.IPv4Address.*.IPAddress",
+    ]) {
         for (_, pr) in group_rows(&dhcp_found, "Device.DHCPv4.Server.Pool.") {
             let mut leases: BTreeMap<String, (String, String)> = BTreeMap::new();
             for (k, v) in &pr {
@@ -448,8 +494,14 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
             }
             for (_, (mac, ip)) in leases {
                 let key = mac.to_ascii_lowercase();
-                if !key.is_empty() && seen_macs.insert(key.clone()) {
+                if !key.is_empty() {
+                    host_by_norm_mac
+                        .entry(normalize_mac_laa(&key))
+                        .or_insert_with(|| (ip.clone(), String::new()));
+                }
+                if clients.is_empty() && !key.is_empty() && seen_macs.insert(key.clone()) {
                     let sta = sta_by_mac.get(&key);
+                    let traffic = metrics.client_rates(&key);
                     clients.push(TopoClient {
                         name: String::new(),
                         ip,
@@ -465,17 +517,28 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
                         signal_dbm: sta.map(|s| s.2.clone()).unwrap_or_default(),
                         downlink_rate: sta.map(|s| s.3.clone()).unwrap_or_default(),
                         uplink_rate: sta.map(|s| s.4.clone()).unwrap_or_default(),
+                        rx_bps: traffic.map(|t| t.0).unwrap_or(0),
+                        tx_bps: traffic.map(|t| t.1).unwrap_or(0),
+                        total_rx_bytes: traffic.map(|t| t.2).unwrap_or(0),
+                        total_tx_bytes: traffic.map(|t| t.3).unwrap_or(0),
+                        has_traffic: traffic.is_some(),
                     });
                 }
             }
         }
     }
 
+    let gw_model = scalar(&device_found, "Device.DeviceInfo.ModelName").unwrap_or_default();
+    let gw_version = scalar(&device_found, "Device.DeviceInfo.SoftwareVersion").unwrap_or_default();
+    let gw_serial = scalar(&device_found, "Device.DeviceInfo.SerialNumber").unwrap_or_default();
+    let gw_uptime = scalar(&device_found, "Device.DeviceInfo.UpTime").unwrap_or_default();
+
     let mesh_nodes: Vec<TopoMeshNode> = mesh_dev_rows
         .into_iter()
         .enumerate()
         .map(|(idx, (_, dev))| {
             let id = dev.get("ID").cloned().unwrap_or_default();
+            let bmac = dev.get("BackhaulMACAddress").cloned().unwrap_or_default();
             let mut radios = BTreeSet::new();
             let mut ssids = BTreeSet::new();
             let mut sta_total = 0u64;
@@ -494,17 +557,98 @@ pub fn get_topology(usp: &UspBridge, metrics: &MetricsCollector) -> ApiResponse 
                     }
                 }
             }
+            let matched = host_by_norm_mac.get(&normalize_mac_laa(&id)).or_else(|| {
+                if bmac.is_empty() {
+                    None
+                } else {
+                    host_by_norm_mac.get(&normalize_mac_laa(&bmac))
+                }
+            });
+            let rcpi = dev
+                .get("MultiAPDevice.Backhaul.Stats.SignalStrength")
+                .cloned()
+                .unwrap_or_default();
+            let model = dev
+                .get("ManufacturerModel")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if idx == 0 {
+                        gw_model.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+            let software_version = dev
+                .get("SoftwareVersion")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if idx == 0 {
+                        gw_version.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+            let serial = dev
+                .get("SerialNumber")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if idx == 0 {
+                        gw_serial.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+            let uptime_secs = dev
+                .get("X_ISPX-CO_UpTime")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if idx == 0 {
+                        gw_uptime.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+            let (ip_address, hostname) = if idx == 0 {
+                (lan_ipv4.clone(), String::new())
+            } else {
+                matched
+                    .map(|(ip, hn)| (ip.clone(), hn.clone()))
+                    .unwrap_or_default()
+            };
             TopoMeshNode {
                 id,
                 is_gateway: idx == 0,
                 role: if idx == 0 {
                     gateway_role.into()
                 } else {
-                    "Mesh Extender".into()
+                    "Wi-Fi Extender".into()
                 },
+                hostname,
+                ip_address,
+                manufacturer: dev.get("Manufacturer").cloned().unwrap_or_default(),
+                model,
+                serial,
+                software_version,
+                uptime_secs,
+                join_state: dev.get("X_ISPX-CO_JoinState").cloned().unwrap_or_default(),
                 mesh_state: dev.get("X_ISPX-CO_MeshState").cloned().unwrap_or_default(),
+                backhaul_mac: bmac,
                 backhaul_media: dev.get("BackhaulMediaType").cloned().unwrap_or_default(),
                 backhaul_phy_mbps: dev.get("BackhaulPHYRate").cloned().unwrap_or_default(),
+                backhaul_signal_dbm: rcpi_to_dbm(&rcpi),
+                backhaul_signal_rcpi: rcpi,
+                backhaul_bytes_sent: dev
+                    .get("MultiAPDevice.Backhaul.Stats.BytesSent")
+                    .cloned()
+                    .unwrap_or_default(),
+                backhaul_bytes_recv: dev
+                    .get("MultiAPDevice.Backhaul.Stats.BytesReceived")
+                    .cloned()
+                    .unwrap_or_default(),
                 radio_count: radios.len(),
                 sta_total,
                 ssids: ssids.into_iter().collect(),

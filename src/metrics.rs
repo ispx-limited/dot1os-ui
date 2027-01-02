@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_INTERFACES: usize = 16;
+const MAX_CLIENTS: usize = 32;
 pub const MAX_SAMPLES: usize = 90;
 pub const WINDOW_SECS: u64 = 900;
 #[cfg(debug_assertions)]
@@ -65,9 +66,39 @@ pub struct RawInterfaceSample {
     pub err_tx: u64,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ClientMetricPoint {
+    pub ts: u64,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PrevClientCounters {
+    ts: u64,
+    at: Option<Instant>,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ClientHistory {
+    mac: String,
+    prev: Option<PrevClientCounters>,
+    points: VecDeque<ClientMetricPoint>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawClientSample {
+    pub mac: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
 #[derive(Default)]
 struct MetricsState {
     interfaces: BTreeMap<String, InterfaceHistory>,
+    clients: BTreeMap<String, ClientHistory>,
 }
 
 pub struct MetricsCollector {
@@ -177,6 +208,66 @@ impl MetricsCollector {
         }
     }
 
+    /// Records a batch of raw per-client byte counters at `ts_unix`.
+    pub fn record_clients(&self, ts_unix: u64, samples: Vec<RawClientSample>) {
+        self.record_clients_at(ts_unix, None, samples);
+    }
+
+    fn record_clients_at(&self, ts_unix: u64, now: Option<Instant>, samples: Vec<RawClientSample>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for s in samples {
+            let key = s.mac.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if !st.clients.contains_key(&key) && st.clients.len() >= MAX_CLIENTS {
+                continue;
+            }
+            let entry = st
+                .clients
+                .entry(key.clone())
+                .or_insert_with(|| ClientHistory {
+                    mac: key,
+                    prev: None,
+                    points: VecDeque::with_capacity(MAX_SAMPLES),
+                });
+            if let Some(prev) = &entry.prev {
+                let rx_delta = s.rx_bytes.saturating_sub(prev.rx_bytes);
+                let tx_delta = s.tx_bytes.saturating_sub(prev.tx_bytes);
+                let (rx_bps, tx_bps) = match (now, prev.at) {
+                    (Some(t), Some(p)) => {
+                        let dt_ms = (t.saturating_duration_since(p).as_millis() as u64).max(100);
+                        (
+                            (u128::from(rx_delta).saturating_mul(8_000) / u128::from(dt_ms)) as u64,
+                            (u128::from(tx_delta).saturating_mul(8_000) / u128::from(dt_ms)) as u64,
+                        )
+                    }
+                    _ => {
+                        let dt = ts_unix.saturating_sub(prev.ts).max(1);
+                        (
+                            rx_delta.saturating_mul(8) / dt,
+                            tx_delta.saturating_mul(8) / dt,
+                        )
+                    }
+                };
+                if entry.points.len() >= MAX_SAMPLES {
+                    entry.points.pop_front();
+                }
+                entry.points.push_back(ClientMetricPoint {
+                    ts: ts_unix,
+                    rx_bps,
+                    tx_bps,
+                });
+            }
+            entry.prev = Some(PrevClientCounters {
+                ts: ts_unix,
+                at: now,
+                rx_bytes: s.rx_bytes,
+                tx_bytes: s.tx_bytes,
+            });
+        }
+    }
+
     pub fn sample_once(&self, usp: &UspBridge) {
         let mut samples = Vec::new();
         if let Ok(found) = usp.get_uncached(&[
@@ -189,14 +280,18 @@ impl MetricsCollector {
             "Device.Ethernet.Interface.*.Stats.ErrorsSent",
         ]) {
             for (i, r) in crate::api::group_rows(&found, "Device.Ethernet.Interface.") {
-                let name = r
-                    .get("Name")
-                    .map(|s| clean_text(s, 32))
-                    .unwrap_or_else(|| format!("eth{i}"));
+                let name = r.get("Name").map(|s| clean_text(s, 32)).unwrap_or_default();
                 let alias = r
                     .get("Alias")
                     .map(|s| clean_text(s, 32))
                     .unwrap_or_default();
+                let status = r
+                    .get("Status")
+                    .map(|s| clean_text(s, 32))
+                    .unwrap_or_default();
+                if !crate::api::is_physical_ethernet(&name, &alias, &status) {
+                    continue;
+                }
                 let is_wan = alias.to_ascii_lowercase().contains("wan")
                     || name.to_ascii_lowercase().contains("wan");
                 samples.push(RawInterfaceSample {
@@ -205,10 +300,7 @@ impl MetricsCollector {
                     alias,
                     kind: "ethernet".into(),
                     upstream: is_wan,
-                    status: r
-                        .get("Status")
-                        .map(|s| clean_text(s, 32))
-                        .unwrap_or_default(),
+                    status,
                     rx_bytes: parse_u64(&r, "Stats.BytesReceived"),
                     tx_bytes: parse_u64(&r, "Stats.BytesSent"),
                     err_rx: parse_u64(&r, "Stats.ErrorsReceived"),
@@ -268,9 +360,73 @@ impl MetricsCollector {
             }
         }
 
+        let now_ts = unix_now();
+        let now_inst = Instant::now();
         if !samples.is_empty() {
-            self.record_at(unix_now(), Some(Instant::now()), samples);
+            self.record_at(now_ts, Some(now_inst), samples);
         }
+
+        if let Ok(sta_found) = usp.get_uncached(&[
+            "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.STA.*.MACAddress",
+            "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.STA.*.BytesReceived",
+            "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.STA.*.BytesSent",
+        ]) {
+            let client_samples = collect_sta_samples(&sta_found);
+            if !client_samples.is_empty() {
+                self.record_clients_at(now_ts, Some(now_inst), client_samples);
+            }
+        }
+    }
+
+    /// Returns `(rx_bps, tx_bps, total_rx_bytes, total_tx_bytes)` for a client MAC if sampled.
+    pub fn client_rates(&self, mac: &str) -> Option<(u64, u64, u64, u64)> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let h = st.clients.get(&mac.trim().to_ascii_lowercase())?;
+        let (rx_bps, tx_bps) = h
+            .points
+            .back()
+            .map(|p| (p.rx_bps, p.tx_bps))
+            .unwrap_or((0, 0));
+        let prev = h.prev.as_ref()?;
+        Some((rx_bps, tx_bps, prev.rx_bytes, prev.tx_bytes))
+    }
+
+    pub fn clients_snapshot(&self, mac_filter: Option<&str>) -> Value {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let filter = mac_filter
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty());
+        let clients: Vec<Value> = st
+            .clients
+            .values()
+            .filter(|h| filter.as_deref().is_none_or(|f| h.mac == f))
+            .map(|h| {
+                let (cur_rx, cur_tx) = h
+                    .points
+                    .back()
+                    .map(|p| (p.rx_bps, p.tx_bps))
+                    .unwrap_or((0, 0));
+                let peak_rx = h.points.iter().map(|p| p.rx_bps).max().unwrap_or(0);
+                let peak_tx = h.points.iter().map(|p| p.tx_bps).max().unwrap_or(0);
+                let total_rx_bytes = h.prev.as_ref().map(|p| p.rx_bytes).unwrap_or(0);
+                let total_tx_bytes = h.prev.as_ref().map(|p| p.tx_bytes).unwrap_or(0);
+                json!({
+                    "mac": h.mac,
+                    "current_rx_bps": cur_rx,
+                    "current_tx_bps": cur_tx,
+                    "peak_rx_bps": peak_rx,
+                    "peak_tx_bps": peak_tx,
+                    "total_rx_bytes": total_rx_bytes,
+                    "total_tx_bytes": total_tx_bytes,
+                    "points": h.points,
+                })
+            })
+            .collect();
+        json!({
+            "interval_secs": self.interval.as_secs(),
+            "window_secs": WINDOW_SECS,
+            "clients": clients,
+        })
     }
 
     pub fn start_background(collector: Arc<Self>, usp: Arc<UspBridge>) {
@@ -356,6 +512,43 @@ impl MetricsCollector {
             "interfaces": interfaces,
         })
     }
+}
+
+fn collect_sta_samples(found: &[crate::usp::FoundPath]) -> Vec<RawClientSample> {
+    let mut by_row: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
+    for (path, val) in found.iter().flat_map(|f| f.params.iter()) {
+        if !path.starts_with("Device.WiFi.DataElements.Network.Device.") || !path.contains(".STA.")
+        {
+            continue;
+        }
+        let Some((row, field)) = path.rsplit_once('.') else {
+            continue;
+        };
+        let entry = by_row.entry(row.to_string()).or_default();
+        match field {
+            "MACAddress" => entry.0 = clean_text(val, 32).to_ascii_lowercase(),
+            "BytesReceived" => entry.1 = val.trim().parse::<u64>().unwrap_or(0),
+            "BytesSent" => entry.2 = val.trim().parse::<u64>().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let mut by_mac: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (_, (mac, rx, tx)) in by_row {
+        if mac.is_empty() {
+            continue;
+        }
+        let entry = by_mac.entry(mac).or_default();
+        entry.0 = entry.0.saturating_add(rx);
+        entry.1 = entry.1.saturating_add(tx);
+    }
+    by_mac
+        .into_iter()
+        .map(|(mac, (rx_bytes, tx_bytes))| RawClientSample {
+            mac,
+            rx_bytes,
+            tx_bytes,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -452,5 +645,84 @@ mod tests {
         }
         let snap = c.snapshot();
         assert_eq!(snap["sample_count"], MAX_SAMPLES);
+    }
+
+    #[test]
+    fn client_rates_compute_wrap_safely_and_parse_sta_rows() {
+        let c = MetricsCollector::new(Duration::from_secs(10));
+        c.record_clients(
+            100,
+            vec![RawClientSample {
+                mac: "AA:BB:CC:DD:EE:01".into(),
+                rx_bytes: 1000,
+                tx_bytes: 2000,
+            }],
+        );
+        assert_eq!(
+            c.client_rates("aa:bb:cc:dd:ee:01"),
+            Some((0, 0, 1000, 2000))
+        );
+        c.record_clients(
+            110,
+            vec![RawClientSample {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                rx_bytes: 13500,
+                tx_bytes: 7000,
+            }],
+        );
+        assert_eq!(
+            c.client_rates("AA:BB:CC:DD:EE:01"),
+            Some((10000, 4000, 13500, 7000))
+        );
+        // Wrap resets rate safely to 0.
+        c.record_clients(
+            120,
+            vec![RawClientSample {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                rx_bytes: 500,
+                tx_bytes: 100,
+            }],
+        );
+        assert_eq!(c.client_rates("aa:bb:cc:dd:ee:01"), Some((0, 0, 500, 100)));
+
+        // MAX_CLIENTS bounds retained client entries.
+        let many: Vec<RawClientSample> = (0..40u8)
+            .map(|i| RawClientSample {
+                mac: format!("02:00:00:00:00:{i:02x}"),
+                rx_bytes: 10,
+                tx_bytes: 20,
+            })
+            .collect();
+        c.record_clients(130, many);
+        let snap = c.clients_snapshot(None);
+        assert_eq!(snap["clients"].as_array().unwrap().len(), MAX_CLIENTS);
+
+        // Nested DataElements STA row parsing.
+        let found = vec![crate::usp::FoundPath {
+            requested: "Device.WiFi.DataElements.Network.Device.*.Radio.*.BSS.*.STA.*.".into(),
+            error: None,
+            params: vec![
+                (
+                    "Device.WiFi.DataElements.Network.Device.1.Radio.1.BSS.1.STA.1.MACAddress"
+                        .into(),
+                    "10:20:30:40:50:60".into(),
+                ),
+                (
+                    "Device.WiFi.DataElements.Network.Device.1.Radio.1.BSS.1.STA.1.BytesReceived"
+                        .into(),
+                    "4000".into(),
+                ),
+                (
+                    "Device.WiFi.DataElements.Network.Device.1.Radio.1.BSS.1.STA.1.BytesSent"
+                        .into(),
+                    "9000".into(),
+                ),
+            ],
+        }];
+        let parsed = collect_sta_samples(&found);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].mac, "10:20:30:40:50:60");
+        assert_eq!(parsed[0].rx_bytes, 4000);
+        assert_eq!(parsed[0].tx_bytes, 9000);
     }
 }

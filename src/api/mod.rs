@@ -216,3 +216,91 @@ pub fn parse_json_body(body: &[u8]) -> Result<Value, ApiResponse> {
 pub fn get_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
     val.get(key).and_then(Value::as_str)
 }
+
+/// Returns `true` for real Ethernet ports, excluding `NotPresent` slots and
+/// non-Ethernet Wi-Fi/PCIe placeholder rows that some gateways expose.
+pub fn is_physical_ethernet(name: &str, alias: &str, status: &str) -> bool {
+    if status.eq_ignore_ascii_case("NotPresent") || name.trim().is_empty() {
+        return false;
+    }
+    let name_low = name.trim().to_ascii_lowercase();
+    let alias_low = alias.trim().to_ascii_lowercase();
+    for s in [name_low.as_str(), alias_low.as_str()] {
+        if s.contains(".wifi") || s.ends_with("wifi") || s.contains("0000:") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strips internal `cpe-` alias prefixes for subscriber-friendly port labels.
+pub fn clean_port_label(alias: &str, name: &str) -> String {
+    let trimmed = alias.trim();
+    let stripped = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("cpe-") {
+        trimmed[4..].trim()
+    } else {
+        trimmed
+    };
+    if !stripped.is_empty() {
+        stripped.to_string()
+    } else {
+        name.trim().to_string()
+    }
+}
+
+/// Clears the IEEE 802 locally-administered bit (bit 1 of octet 0) so EasyMesh
+/// AL-MACs correlate with host/DHCP MACs that share the same burned-in address.
+pub fn normalize_mac_laa(mac: &str) -> String {
+    let trimmed = mac.trim().to_ascii_lowercase();
+    let Some((first, rest)) = trimmed.split_once(':') else {
+        return trimmed;
+    };
+    let Ok(byte) = u8::from_str_radix(first, 16) else {
+        return trimmed;
+    };
+    format!("{:02x}:{rest}", byte & !0x02)
+}
+
+/// Converts TR-181/IEEE 802.11 RCPI (`1..=220`) to approximate RSSI in dBm.
+pub fn rcpi_to_dbm(rcpi_raw: &str) -> String {
+    let Ok(rcpi) = rcpi_raw.trim().parse::<i32>() else {
+        return String::new();
+    };
+    if (1..=220).contains(&rcpi) {
+        ((rcpi / 2) - 110).to_string()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_non_ethernet_wifi_and_not_present_ports() {
+        assert!(!is_physical_ethernet(
+            "wifi0",
+            "cpe-18000000.wifi",
+            "NotPresent"
+        ));
+        assert!(!is_physical_ethernet("eth9", "cpe-18000000.wifi", "Down"));
+        assert!(!is_physical_ethernet("", "cpe-0000:01:00.0", "NotPresent"));
+        assert!(!is_physical_ethernet("phy0", "cpe-0000:01:00.0", "Down"));
+        assert!(is_physical_ethernet("lan1", "cpe-LAN 1", "Up"));
+        assert!(is_physical_ethernet("wan", "cpe-WAN", "Down"));
+        assert_eq!(clean_port_label("cpe-LAN 1", "lan1"), "LAN 1");
+        assert_eq!(clean_port_label("cpe-WAN", "wan"), "WAN");
+        assert_eq!(clean_port_label("cpe-", "lan2"), "lan2");
+        assert_eq!(clean_port_label("", "lan3"), "lan3");
+    }
+
+    #[test]
+    fn normalizes_laa_mac_and_converts_rcpi() {
+        assert_eq!(normalize_mac_laa("3E:F7:5D:F1:87:30"), "3c:f7:5d:f1:87:30");
+        assert_eq!(normalize_mac_laa("3c:f7:5d:f1:87:30"), "3c:f7:5d:f1:87:30");
+        assert_eq!(rcpi_to_dbm("100"), "-60");
+        assert_eq!(rcpi_to_dbm("0"), "");
+        assert_eq!(rcpi_to_dbm("255"), "");
+    }
+}
