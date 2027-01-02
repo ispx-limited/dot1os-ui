@@ -5,7 +5,7 @@ use dot1os_ui::http::{AppState, serve};
 use dot1os_ui::metrics::MetricsCollector;
 use dot1os_ui::tls;
 use dot1os_ui::usp::pb::{self, Value, Writer};
-use dot1os_ui::usp::{OperateOutcome, UspBridge, UspClient, UspError, uds};
+use dot1os_ui::usp::{OperateOutcome, UspBridge, UspError, uds};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
@@ -50,6 +50,7 @@ struct MockState {
     denied_prefixes: Vec<String>,
     unsupported_prefixes: Vec<String>,
     force_error: Option<(u32, String)>,
+    drop_op_complete: bool,
     last_set_batch_len: usize,
     set_count: usize,
     add_count: usize,
@@ -268,6 +269,10 @@ fn handle_mock_record(
             });
             let _ = uds::send(stream, &[(uds::RECORD, &op_resp)]);
 
+            if state.lock().unwrap().drop_op_complete {
+                return;
+            }
+
             // Interleaved unrelated OperationComplete with a different command_key.
             let noise = wrap_usp("os::mock-gw", peer, "notify-noise", 3, |b| {
                 b.msg(1, |r| {
@@ -339,7 +344,7 @@ fn handle_mock_record(
                         dr.msg(1, |dor| {
                             dor.str(1, &path).msg(2, |st_w| {
                                 st_w.msg(2, |ok| {
-                                    ok.str_item(1, &path);
+                                    ok.str(1, &path);
                                 });
                             });
                         });
@@ -580,20 +585,15 @@ fn split_http(resp: &str) -> (&str, &str) {
 fn usp_async_operate_matches_command_key_and_handles_errors() {
     let mock = seeded_state();
     let (sock, stop) = spawn_mock_broker(Arc::clone(&mock));
-    let mut client = UspClient::connect(
-        Some(sock.to_str().unwrap()),
-        "os::ui-test",
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    assert_eq!(client.broker(), "os::mock-gw");
+    let bridge = UspBridge::new(
+        Some(sock.to_str().unwrap().into()),
+        "os::ui-test".into(),
+        Duration::from_secs(0),
+        Duration::from_secs(3),
+    );
 
-    let res = client
-        .operate(
-            "Device.IP.Diagnostics.IPPing()",
-            &[("Host", "1.1.1.1")],
-            Duration::from_secs(3),
-        )
+    let res = bridge
+        .operate("Device.IP.Diagnostics.IPPing()", &[("Host", "1.1.1.1")])
         .unwrap();
     match res {
         OperateOutcome::Completed { outputs } => {
@@ -603,17 +603,64 @@ fn usp_async_operate_matches_command_key_and_handles_errors() {
         other => panic!("unexpected operate outcome: {other:?}"),
     }
 
+    // Per-path partial errors (7006 denied, 7026 unsupported) keep valid sibling results.
+    {
+        let mut st = mock.lock().unwrap();
+        st.denied_prefixes
+            .push("Device.LocalAgent.Controller.".into());
+        st.unsupported_prefixes.push("Device.NonExistent.".into());
+    }
+    let partial = bridge
+        .get(&[
+            "Device.DeviceInfo.ModelName",
+            "Device.LocalAgent.Controller.",
+            "Device.NonExistent.",
+        ])
+        .unwrap();
+    assert_eq!(partial.len(), 3);
+    assert!(partial[0].error.is_none());
+    assert!(
+        partial[0]
+            .params
+            .iter()
+            .any(|(k, v)| k == "Device.DeviceInfo.ModelName" && v == "LabRouter")
+    );
+    assert_eq!(partial[1].error.as_ref().map(|(c, _)| *c), Some(7006));
+    assert_eq!(partial[2].error.as_ref().map(|(c, _)| *c), Some(7026));
+
     // Force 7003 and 7005 error codes.
     mock.lock().unwrap().force_error = Some((7003, "response exceeds maximum size".into()));
-    let err = client.get(&["Device."]).unwrap_err();
+    let err = bridge.get(&["Device."]).unwrap_err();
     assert!(err.is_rate_or_size_limit());
 
     mock.lock().unwrap().force_error = Some((7005, "daily flash write budget exceeded".into()));
-    let err = client
+    let err = bridge
         .set(&[("Device.DeviceInfo.", &[("FriendlyName", "x")])])
         .unwrap_err();
     assert!(err.is_budget_exceeded());
     assert!(matches!(err, UspError::Usp { code: 7005, .. }));
+
+    // Pending outcome when OperationComplete does not arrive before operate_timeout.
+    {
+        let mut st = mock.lock().unwrap();
+        st.force_error = None;
+        st.drop_op_complete = true;
+    }
+    let pending_bridge = UspBridge::new(
+        Some(sock.to_str().unwrap().into()),
+        "os::ui-pending".into(),
+        Duration::from_secs(0),
+        Duration::from_millis(150),
+    );
+    let pending = pending_bridge
+        .operate("Device.IP.Diagnostics.IPPing()", &[("Host", "1.1.1.1")])
+        .unwrap();
+    assert_eq!(
+        pending,
+        OperateOutcome::Pending {
+            request_path: "Device.LocalAgent.Request.1".into()
+        }
+    );
 
     stop.store(true, Ordering::Relaxed);
 }

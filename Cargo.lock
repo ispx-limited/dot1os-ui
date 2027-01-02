@@ -286,6 +286,7 @@ name = "dot1os-ui"
 version = "0.2.0"
 dependencies = [
  "base64",
+ "dot1os-usp",
  "flate2",
  "hmac",
  "ml-kem",
@@ -305,6 +306,11 @@ dependencies = [
  "time",
  "x25519-dalek",
 ]
+
+[[package]]
+name = "dot1os-usp"
+version = "0.0.0"
+source = "git+https://github.com/ispx-limited/dot1os?rev=ea63bc4ac44a9718085fbf9657ef8d98cd62edc8#ea63bc4ac44a9718085fbf9657ef8d98cd62edc8"
 
 [[package]]
 name = "ecdsa"

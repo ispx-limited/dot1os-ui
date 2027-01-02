@@ -6,7 +6,7 @@
 #   docker buildx build --platform linux/arm64,linux/arm/v7,linux/amd64,linux/mips,linux/mipsle -t dot1os-ui .
 #   docker build --platform linux/amd64 -t dot1os-ui:local .
 FROM --platform=$BUILDPLATFORM rust:1.94-slim-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip xz-utils \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git python3-pip xz-utils \
     && pip3 install --break-system-packages --no-cache-dir ziglang==0.13.0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -24,6 +24,7 @@ COPY web web
 COPY third_party third_party
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     set -e; \
     case "${TARGETARCH}${TARGETVARIANT}" in \

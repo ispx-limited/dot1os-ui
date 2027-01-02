@@ -46,19 +46,6 @@ struct ObjectMeta {
     instances: Vec<InstanceMeta>,
 }
 
-fn value_type_name(code: u32) -> &'static str {
-    match code {
-        2 => "boolean",
-        3 => "dateTime",
-        6 => "int",
-        7 => "long",
-        8 => "string",
-        9 => "unsignedInt",
-        10 => "unsignedLong",
-        _ => "string",
-    }
-}
-
 fn instance_sort_key(path: &str) -> (u64, &str) {
     let idx = path
         .trim_end_matches('.')
@@ -104,27 +91,21 @@ pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
             "Path must start with Device., end with ., and contain no wildcards.",
         );
     }
-    let dm = match usp.get_supported_dm(&[path], true, true, true, true) {
+    let dm = match usp.get_supported_dm(path, true) {
         Ok(r) => r,
         Err(e) => return map_usp_error(&e),
     };
-    let Some(first) = dm.into_iter().next() else {
-        return ApiResponse::err(404, "not_found", "No schema returned for path.");
-    };
-    if let Some((code, msg)) = first.error {
-        return map_usp_error(&crate::usp::UspError::Usp { code, message: msg });
-    }
 
     let mut objects = Vec::new();
     let mut seen_paths = std::collections::BTreeSet::new();
-    for obj in first.objects {
+    for obj in dm.into_values() {
         let concrete = concretize_path(path, &obj.path);
         if !seen_paths.insert(concrete.clone()) {
             continue;
         }
         let mut instances = Vec::new();
         let is_requested_instance = concrete == path && ends_with_instance_num(path);
-        if obj.is_multi_instance && !is_requested_instance {
+        if obj.is_table && !is_requested_instance {
             let table_path = if let Some(t) = concrete.strip_suffix("{i}.") {
                 Some(t)
             } else if !concrete.contains("{i}.") && !ends_with_instance_num(&concrete) {
@@ -134,17 +115,13 @@ pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
             };
             if let Some(tp) = table_path
                 && !tp.contains("{i}.")
-                && let Ok(ir) = usp.get_instances(&[tp], true)
-                && let Some(item) = ir.into_iter().next()
-                && item.error.is_none()
+                && let Ok(ir) = usp.get_instances(tp, true)
             {
-                instances = item
-                    .instances
+                instances = ir
                     .into_iter()
-                    .map(|e| InstanceMeta {
-                        path: e.path,
-                        keys: e
-                            .unique_keys
+                    .map(|(inst_path, keys)| InstanceMeta {
+                        path: inst_path,
+                        keys: keys
                             .into_iter()
                             .map(|(k, v)| (clean_text(&k, 64), clean_text(&v, 128)))
                             .collect(),
@@ -158,7 +135,7 @@ pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
             .map(|p| ParamMeta {
                 name: p.name,
                 writable: p.writable,
-                value_type: value_type_name(p.value_type).into(),
+                value_type: p.value_type.as_str().into(),
             })
             .collect();
         params.sort_by(|a, b| a.name.cmp(&b.name));
@@ -167,9 +144,9 @@ pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
             .into_iter()
             .map(|c| CommandMeta {
                 name: c.name,
-                inputs: c.inputs,
-                outputs: c.outputs,
-                async_cmd: c.command_type == 2,
+                inputs: c.input,
+                outputs: c.output,
+                async_cmd: c.is_async,
             })
             .collect();
         commands.sort_by(|a, b| a.name.cmp(&b.name));
@@ -178,15 +155,15 @@ pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
             .into_iter()
             .map(|ev| EventMeta {
                 name: ev.name,
-                args: ev.args,
+                args: ev.fields,
             })
             .collect();
         events.sort_by(|a, b| a.name.cmp(&b.name));
         instances.sort_by(|a, b| instance_sort_key(&a.path).cmp(&instance_sort_key(&b.path)));
         objects.push(ObjectMeta {
             path: concrete,
-            creatable: obj.creatable,
-            is_multi_instance: obj.is_multi_instance,
+            creatable: obj.is_creatable,
+            is_multi_instance: obj.is_table,
             params,
             commands,
             events,
@@ -197,7 +174,7 @@ pub fn get_schema(usp: &UspBridge, path: &str) -> ApiResponse {
     objects.sort_by(|a, b| a.path.cmp(&b.path));
 
     ApiResponse::ok(json!({
-        "requested": first.requested,
+        "requested": path,
         "read_only": true,
         "objects": objects,
     }))
